@@ -105,7 +105,7 @@ Storage write rule: code that can write internal storage accepts only partitions
 | USB-C | Type-C UCSI role notifications and xHCI host controller loan/return switching. In device mode the development configuration provides live kernel logs, a userspace serial console, keyboard and pointer input, and CDC-NCM file transfer |
 | Video decoding | Iris VPU 3.5 driver and VideoToolbox integration; VideoToolbox is not taken over by default (`piano-video-vt=0`), and 1080p H.264/HEVC playback still has problems |
 | External displays | USB-C port state is available; actual DP link training and external scanout remain unimplemented |
-| Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided |
+| Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; the app can also write preview frames to a silent Motion JPEG movie (pending device testing). Autofocus and a system-wide camera interface are still unavailable |
 | Torch | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command |
 | Temperature | Hardware temperature readings |
 

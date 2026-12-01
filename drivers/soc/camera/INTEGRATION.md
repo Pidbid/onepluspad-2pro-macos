@@ -41,12 +41,12 @@ DMA 使用受管、物理连续的内存，每页检查 `pmap_valid_address`；�
 
 安装文件为 `output/utilities/install/Applications/ErhaiCamera.app` 和 `output/utilities/install/usr/local/bin/erhai-camera`。完整桌面配方将它们装入 Data 卷对应的 `/Applications/ErhaiCamera.app` 与 `/usr/local/bin/erhai-camera`，不安装相机 LaunchDaemon。目标与链接架构均为 arm64e，使用现有容器编译和 Apple linker socket；两个程序带 `com.unixnu.piano-camera.client` entitlement，通过 ABI 2 访问驱动。
 
-App 提供前后摄选择、连续取帧预览与 PNG 保存。CLI 支持 `--status`、`--rear PNG`、`--front PNG` 和 `--frames N`；后者取 N 帧后保存最后一帧，不生成视频。
+App 提供前后摄选择、连续取帧预览与 PNG 保存。应用内的无声录像复用同一批预览帧，由 AppKit 压缩为 JPEG，交给 AVFoundation 写入 QuickTime 影片。CLI 支持 `--status`、`--rear PNG`、`--front PNG` 和 `--frames N`；后者取 N 帧后保存最后一帧，不生成视频。
 
 CLI 的 `--probe` 会依次启动双摄取帧，不是 L1 survey。窗口关闭会取消接收并等待 worker 清理；内核 clientClose 也等待下电，超时返回错误，不谎报完成。真实 DMA 故障仍保留隔离资源，防止释放可能继续被硬件访问的内存。
 
 ## 支持范围
 
-当前路径提供前后摄固定焦点抓帧与用户态 ISP。自动对焦、录像编码以及 AVFoundation/CoreMediaIO 摄像头插件尚未实现；专用 App/CLI 的抓帧结果不代表第三方视频通话应用兼容性已验证。
+当前路径提供前后摄固定焦点抓帧与用户态 ISP。无声录像待平板验证。自动对焦和向第三方应用提供摄像头的 Core Media I/O 扩展仍待实现。
 
 来源与许可已记录在仓库顶层 [NOTICE](../../../NOTICE)、[pins/camera.lock.toml](../../../pins/camera.lock.toml) 和各源文件中；组件来源细节见本目录的 `NOTICE.md`。
