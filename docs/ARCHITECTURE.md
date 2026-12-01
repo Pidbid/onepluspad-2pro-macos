@@ -111,6 +111,8 @@ Ubuntu 与 Android 通过已有的 `erhai-switch` 切换时，需要同步更新
 
 ## 蓝牙连接验证
 
+BrcmPatchRAM 在固件上传后把 USB 控制器交给系统驱动；IntelBluetoothFirmware 也在初始化成功后才发布 `FirmwareLoaded`。一加平板的 WCN7860 通过 UART 传输 H4。这里需要核对的交接点是固件初始化成功、UART 自检数据清空、H4 解析器回到包起点，然后才向 macOS 报告就绪。已运行的控制器收到普通电源查询时应保留正在传输的包。 [BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM/blob/65389020769837e92e9fb939bac34bd9a3e25bb2/README.md#L267-L284) · [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/blob/a414375505fa3b014be32f8fca31b5bbfdf9f10f/IntelBluetoothFirmware/IntelBluetoothFirmware.cpp#L81-L102)
+
 在已装入本分支内核与用户态程序的平板上，让待测 BLE 外设进入可发现、可连接状态。在 macOS 终端执行下面两步。将第二条命令里的 `DEVICE_UUID` 换成第一条中该外设的 `peer=` 值。
 
 ```sh

@@ -111,6 +111,8 @@ Storage write rule: code that can write internal storage accepts only partitions
 
 ## Testing a Bluetooth connection
 
+BrcmPatchRAM hands its USB controller to the system driver after firmware upload. IntelBluetoothFirmware publishes `FirmwareLoaded` after successful setup. The WCN7860 on this board carries H4 over UART. At handoff the firmware must be ready, the UART loopback capture empty and the H4 parsers at a packet boundary before the endpoint reports ready. An ordinary power query on a running controller should preserve in-flight packets. [BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM/blob/65389020769837e92e9fb939bac34bd9a3e25bb2/README.md#L267-L284) · [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/blob/a414375505fa3b014be32f8fca31b5bbfdf9f10f/IntelBluetoothFirmware/IntelBluetoothFirmware.cpp#L81-L102)
+
 On a tablet running this branch's kernel and userspace, put the BLE peripheral in connectable advertising mode. Run the following in the macOS terminal. Replace `DEVICE_UUID` with the peripheral's `peer=` value from the first command.
 
 ```sh
