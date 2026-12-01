@@ -20,6 +20,8 @@ SUPPORT = PROJECT / 'tools/build-support'
 CODE_NAMES = ('bin/bluetoothd', 'bin/BlueTool', 'lib/QcaBTType0.dylib',
               'helpers/piano-bt-runtime-mount', 'helpers/piano-bt-probe')
 REL_RUNTIME = ('bin/bluetoothd', 'bin/BlueTool', 'lib/QcaBTType0.dylib', 'bin/PianoBluetooth.runtime')
+PROBE_SOURCE = PROJECT / 'userland/bluetooth'
+PROBE_FILES = ('probe-main.c', 'ErhaiBLE.m', 'ErhaiBLE.h')
 
 
 def _slice_arm64e(data):
@@ -182,10 +184,14 @@ def _container_compile():
 
     # 4. piano-bt-probe
     probe_o = work / 'probe.o'
-    run(cc, *cflags, '-fobjc-arc', '-fblocks', '-c', src / 'probe.m', '-o', probe_o)
+    run(cc, *cflags, '-fobjc-arc', '-fblocks', '-Dmain=piano_discovery_main',
+        '-c', src / 'probe.m', '-o', probe_o)
+    ble_o, main_o = work / 'ErhaiBLE.o', work / 'probe-main.o'
+    run(cc, *cflags, '-fobjc-arc', '-fblocks', '-c', PROBE_SOURCE / 'ErhaiBLE.m', '-o', ble_o)
+    run(cc, *cflags, '-c', PROBE_SOURCE / 'probe-main.c', '-o', main_o)
     probe = runtime / 'helpers/piano-bt-probe'
     link(probe, ['-e', '_main'],
-         [probe_o, '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth', '-lobjc', '-lSystem'])
+         [main_o, probe_o, ble_o, '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth', '-lobjc', '-lSystem'])
     probe_ent = work / 'probe-entitlements.plist'
     probe_ent.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True,
                                           'com.apple.private.tcc.allow': ['kTCCServiceBluetoothAlways']}))
@@ -206,6 +212,8 @@ def _runtime_version(src_dir):
     h.update(repr(pin['signer']).encode())
     h.update(repr(pin['mac_sdk']).encode())
     h.update(repr(image_lock['native-desktop-recipe']).encode())
+    for name in PROBE_FILES:
+        h.update(name.encode() + b'\0' + (PROBE_SOURCE / name).read_bytes() + b'\0')
     for p in sorted(src_dir.rglob('*')):
         if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc':
             h.update(p.relative_to(src_dir).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')

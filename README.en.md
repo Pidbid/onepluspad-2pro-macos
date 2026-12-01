@@ -55,7 +55,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | 🟡 | Camera | Photos with front and rear cameras through the ErhaiCamera app (fixed focus); video recording is not yet supported and other apps cannot access the cameras |
 | ✅ | Flashlight | Run `piano-torch on` or `piano-torch off` in Terminal |
 | ✅ | Multi-boot | Coexists with Ubuntu and Android; Ubuntu starts by default, and its menu restarts into macOS |
-| 🟡 | Bluetooth | Scans for nearby devices; pairing keyboards, mice and headphones is not yet supported |
+| 🟡 | Bluetooth | Discovery works. A [connection probe](docs/ARCHITECTURE.en.md#testing-a-bluetooth-connection) can test a selected BLE peripheral. Keyboard and mouse pairing, reconnect and headphone audio still await device validation |
 | 🟡 | Video playback | Hardware decoding is off by default; the CPU decodes in software, which plays normally at higher power consumption |
 | ❌ | External displays | Video output is not yet supported |
 | ❌ | Stock 67 W fast charging, deep standby | In development |

@@ -109,6 +109,19 @@ Ubuntu 与 Android 通过已有的 `erhai-switch` 切换时，需要同步更新
 | 手电筒 | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 |
 | 温度 | 硬件温度读数 |
 
+## 蓝牙连接验证
+
+在已装入本分支内核与用户态程序的平板上，让待测 BLE 外设进入可发现、可连接状态。在 macOS 终端执行下面两步。将第二条命令里的 `DEVICE_UUID` 换成第一条中该外设的 `peer=` 值。
+
+```sh
+/opt/erhai/libexec/piano-bt-probe --le-list 15
+/opt/erhai/libexec/piano-bt-probe --le-connect DEVICE_UUID 30
+```
+
+看到 `connected=1` 表示 CoreBluetooth 已报告连接成功；随后 `discovered=N` 给出返回的 GATT 服务数。探针结束时会释放自己的连接。如果外设提供已知的可读特征，可用 `--le-read DEVICE_UUID SERVICE_UUID CHARACTERISTIC_UUID 30` 测试一次读取。输出只显示字节数。受保护的特征可能触发 macOS 配对提示，普通读取成功只能证明 GATT 可用。
+
+超时或失败时记录最后一个 `stage=`、错误域与错误码。可在初次启动和系统唤醒后对同一外设分别运行。要验收键鼠，还需在系统设置中配对、确认实际按键或移动，并验证唤醒后重连；经典蓝牙耳机需单独验证配对和音频播放。分享日志前删去外设名称和设备 UUID。
+
 ## 名字的来历
 
 一加平板 2 Pro 的代号是 `erhai`，本项目自己写的驱动和工具用 `Erhai` / `erhai-` 前缀。

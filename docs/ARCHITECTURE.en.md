@@ -109,6 +109,19 @@ Storage write rule: code that can write internal storage accepts only partitions
 | Torch | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command |
 | Temperature | Hardware temperature readings |
 
+## Testing a Bluetooth connection
+
+On a tablet running this branch's kernel and userspace, put the BLE peripheral in connectable advertising mode. Run the following in the macOS terminal. Replace `DEVICE_UUID` with the peripheral's `peer=` value from the first command.
+
+```sh
+/opt/erhai/libexec/piano-bt-probe --le-list 15
+/opt/erhai/libexec/piano-bt-probe --le-connect DEVICE_UUID 30
+```
+
+`connected=1` means CoreBluetooth reported a connection. The subsequent `discovered=N` gives the number of GATT services returned. The probe releases its connection when finished. If the peripheral has a known readable characteristic, use `--le-read DEVICE_UUID SERVICE_UUID CHARACTERISTIC_UUID 30` to read it once. The probe prints the byte count only. A protected characteristic may trigger a macOS pairing prompt. A successful unprotected read establishes GATT access only.
+
+On timeout or failure, record the last `stage=`, error domain and error code. Compare the same peripheral after a fresh boot and after waking the tablet. To verify a keyboard or mouse, pair it in System Settings, test actual input and reconnect after sleep. A classic Bluetooth headset requires its own pairing and audio playback test. Remove names and peer UUIDs before sharing logs.
+
 ## Where the names come from
 
 The OnePlus Pad 2 Pro's codename is `erhai`; drivers and tools written by this project use the `Erhai` / `erhai-` prefix.
