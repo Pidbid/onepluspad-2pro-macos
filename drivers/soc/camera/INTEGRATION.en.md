@@ -41,12 +41,12 @@ Production needs no `piano-camera` argument: the published service waits for cli
 
 The installation files are `output/utilities/install/Applications/ErhaiCamera.app` and `output/utilities/install/usr/local/bin/erhai-camera`. The full desktop recipe places them on the Data volume at `/Applications/ErhaiCamera.app` and `/usr/local/bin/erhai-camera`, without a camera LaunchDaemon. Compilation and linking target arm64e through the existing container compiler and Apple linker socket. Both clients carry the `com.unixnu.piano-camera.client` entitlement and access the driver through ABI 2.
 
-The app provides front/rear selection, continuous frame preview and PNG saving. The CLI supports `--status`, `--rear PNG`, `--front PNG` and `--frames N`; the last option captures N frames and saves only the final frame, without producing a video.
+The app provides front/rear selection, continuous frame preview and PNG saving. Its silent recorder uses AppKit to compress preview frames to JPEG and AVFoundation to write a QuickTime movie. The CLI supports `--status`, `--rear PNG`, `--front PNG` and `--frames N`; the last option captures N frames and saves only the final frame, without producing a video.
 
 CLI `--probe` starts both sensors and takes frames; it is not the L1 survey. Closing the window cancels reception and waits for worker cleanup. Kernel clientClose also waits for power-down and returns an error on timeout instead of claiming completion. Actual DMA faults retain quarantined resources so memory cannot be freed while hardware may still access it.
 
 ## Support boundaries
 
-The current path provides fixed-focus capture from both sensors with a userspace ISP. Autofocus, video encoding and an AVFoundation/CoreMediaIO camera plugin are not implemented. Capture through the dedicated app or CLI does not establish compatibility with third-party video-call applications.
+The current path provides fixed-focus capture from both sensors with a userspace ISP. Silent recording awaits tablet testing. Autofocus and a Core Media I/O extension that exposes the camera to other apps remain open.
 
 Provenance and licenses are recorded in the top-level [NOTICE](../../../NOTICE), [pins/camera.lock.toml](../../../pins/camera.lock.toml) and individual source files. Component details are in this directory's `NOTICE.md`.

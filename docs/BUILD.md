@@ -30,6 +30,35 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 
 默认配方创建本地账户 `erhai`，初始密码 `yzddmr6`，启用自动登录并跳过系统设置助理，开机直接进入桌面。指定自己的账户设置或其他文件可传入 `--recipe /path/to/private.toml`。输出含账户数据，以及本地组装的 Apple 和原厂组件，请保存在本地。构建仅生成主机文件，不操作平板。
 
+### 实验：观察 Apple 账户相关服务
+
+默认桌面通过内核启动参数阻止 `/usr/libexec/mobileactivationd` 执行，并在 Data 种子中让 launchd 禁用 `com.apple.apsd`。实验配方移除这两项限制。保留现有私有桌面配方的本地账户设置，将下面的布尔值加到 `[settings]` 中。已有该表时只添加键值行。
+
+```toml
+[settings]
+apple_account_services = true
+```
+
+在新的输出目录构建易失 Data 桌面。生成的 `boot.img` 可用于临时启动，原来安装的 Data 卷不会自动迁移。若用底层 `tools/build boot --data-seed …` 重新打包，也须用 `--recipe` 传入生成该种子的同一份配方，使启动参数与种子设置一致。
+
+```sh
+tools/build desktop --inputs /path/to/inputs --output /path/to/new-account-test \
+  --recipe /path/to/private.toml --reset-after 0
+```
+
+临时启动后，可在平板终端查看 apsd 的禁用覆盖项和两个服务的当前状态，无需输入账户凭据。
+
+```sh
+launchctl print-disabled system | grep -F '"com.apple.apsd"'
+for label in com.apple.apsd com.apple.mobileactivationd; do
+  launchctl print "system/$label" | awk -v label="$label" '/^[[:space:]]*state = / {print label, $0; exit}'
+done
+```
+
+上游内核补丁记录了 `mobileactivationd` 每 15 秒崩溃一次，`dealwith_activation` 报 `Failed to validate OIC` 和 `Invalid UIK/UCRT`。这是默认阻止该进程的原因。若在本机观察到同样的循环，请结束实验，改用默认配方的临时镜像。 [上游补丁 0035](https://raw.githubusercontent.com/Droid-VM/macOS-DroidVM/abcbc18f4791b9cd4a3b2a52c92ef8382435376d/patches/xnu-12377/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch)
+
+第一条没有输出表示未列出 apsd 的显式覆盖项。服务可以按需启动，单次查询仅反映当时状态。此实验保留其余服务限制，设备仍缺少 Secure Enclave 和 AppleKeyStore 密钥包。Apple 账户登录、iCloud 与 App Store 均未经实机验证。
+
 ## 从 ESP 加载桌面
 
 `boot` 与 `desktop` 默认在 300 秒后复位。`--reset-after 0` 启用常驻模式，启动守卫在 180 秒检查 WindowServer 是否已执行，早期故障复位后回到默认 Ubuntu。

@@ -105,9 +105,24 @@ Storage write rule: code that can write internal storage accepts only partitions
 | USB-C | Type-C UCSI role notifications and xHCI host controller loan/return switching. In device mode the development configuration provides live kernel logs, a userspace serial console, keyboard and pointer input, and CDC-NCM file transfer |
 | Video decoding | Iris VPU 3.5 driver and VideoToolbox integration; VideoToolbox is not taken over by default (`piano-video-vt=0`), and 1080p H.264/HEVC playback still has problems |
 | External displays | USB-C port state is available; actual DP link training and external scanout remain unimplemented |
-| Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; autofocus, recording and system-wide camera interfaces are not provided |
+| Cameras | Fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; the app can also write preview frames to a silent Motion JPEG movie (pending device testing). Autofocus and a system-wide camera interface are still unavailable |
 | Torch | Rear four-channel on/off, 400 mA by default and up to 1000 mA; controlled with the `piano-torch` command |
 | Temperature | Hardware temperature readings |
+
+## Testing a Bluetooth connection
+
+BrcmPatchRAM hands its USB controller to the system driver after firmware upload. IntelBluetoothFirmware publishes `FirmwareLoaded` after successful setup. The WCN7860 on this board carries H4 over UART. At handoff the firmware must be ready, the UART loopback capture empty and the H4 parsers at a packet boundary before the endpoint reports ready. An ordinary power query on a running controller should preserve in-flight packets. [BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM/blob/65389020769837e92e9fb939bac34bd9a3e25bb2/README.md#L267-L284) · [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/blob/a414375505fa3b014be32f8fca31b5bbfdf9f10f/IntelBluetoothFirmware/IntelBluetoothFirmware.cpp#L81-L102)
+
+On a tablet running this branch's kernel and userspace, put the BLE peripheral in connectable advertising mode. Run the following in the macOS terminal. Replace `DEVICE_UUID` with the peripheral's `peer=` value from the first command.
+
+```sh
+/opt/erhai/libexec/piano-bt-probe --le-list 15
+/opt/erhai/libexec/piano-bt-probe --le-connect DEVICE_UUID 30
+```
+
+`connected=1` means CoreBluetooth reported a connection. The subsequent `discovered=N` gives the number of GATT services returned. The probe releases its connection when finished. If the peripheral has a known readable characteristic, use `--le-read DEVICE_UUID SERVICE_UUID CHARACTERISTIC_UUID 30` to read it once. The probe prints the byte count only. A protected characteristic may trigger a macOS pairing prompt. A successful unprotected read establishes GATT access only.
+
+On timeout or failure, record the last `stage=`, error domain and error code. Compare the same peripheral after a fresh boot and after waking the tablet. To verify a keyboard or mouse, pair it in System Settings, test actual input and reconnect after sleep. A classic Bluetooth headset requires its own pairing and audio playback test. Remove names and peer UUIDs before sharing logs.
 
 ## Where the names come from
 

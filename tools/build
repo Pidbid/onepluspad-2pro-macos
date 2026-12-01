@@ -20,6 +20,9 @@ import tomllib
 import urllib.request
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'image'))
+from seed_settings import desktop_exec_deny
+
 PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
 
 
@@ -711,7 +714,7 @@ def volatile_data_mib(memory_map):
 
 
 def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, memory_map=None, development=False, root_image=None,
-              project=None):
+              project=None, *, deny_exec):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     image_lock = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
@@ -754,7 +757,6 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             if not path or not path.is_file():
                 sys.exit(f'Missing local {name}: {path}')
         root_image = root_image or output / 'desktop/volumes/root.img'
-        sys.path.insert(0, str(REPO / 'image'))
         import trust_gate
         inventory_dir = output / 'desktop/volumes'
         previous = inventory_dir / 'inventory.json'
@@ -785,7 +787,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                 'vm_compression_limit=1572864 vm_compressor=2 '
                 'piano-usb=2 piano-usb-net=1 piano-usb-net-txflow=1 droidvm-timebase-hz=24000000 native-ufs-root=1 offline-apfs-load=1 '
                 'rootauth=0 union-hide-lower=1 piano-gpu=2 piano-gpu-user-vm=1 '
-                'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
+                f'{deny_exec} '
                 'panic_on_crash_disabled=1')
         # There is no Secure Enclave. acm_fastsim=1 makes AppleCredentialManager (in the collection's keep list) run
         # its built-in software command dispatcher instead of waiting for AppleSEPManager, so LocalAuthentication can
@@ -1054,7 +1056,7 @@ def main():
     parser.add_argument('--project-image', type=Path, help='packed project image for boot; supply the one built with the trust cache')
     parser.add_argument('--root-image', type=Path, help='assembled root image for final Mach-O trust coverage')
     parser.add_argument('--trust-cache', type=Path, help='matching desktop trust cache for boot')
-    parser.add_argument('--recipe', type=Path, help='private account/overlay TOML for volumes')
+    parser.add_argument('--recipe', type=Path, help='private desktop recipe; use the matching recipe when repacking a Data seed')
     parser.add_argument('--data-size-mib', type=int, help='APFS Data capacity in MiB (default: 51200)')
     parser.add_argument('--layout', choices=('dual', 'macos'),
                         help='size Data to fill the macOS share of this install layout (desktop, volumes); bundle for it')
@@ -1075,8 +1077,8 @@ def main():
         parser.error('--development requires boot, desktop or bundle')
     if args.esp and args.target not in ('boot', 'desktop'):
         parser.error('--esp requires boot or desktop')
-    if args.recipe and args.target not in ('volumes', 'desktop', 'bundle'):
-        parser.error('--recipe requires volumes, desktop or bundle')
+    if args.recipe and args.target not in ('volumes', 'desktop', 'bundle') and not (args.target == 'boot' and args.data_seed):
+        parser.error('--recipe requires volumes, desktop, bundle, or boot with --data-seed')
     if args.target in ('wifi', 'bluetooth', 'rotate') and args.data_seed:
         parser.error('--data-seed requires boot')
     if args.project_image and (args.target != 'boot' or not args.data_seed):
@@ -1091,6 +1093,16 @@ def main():
         parser.error('--layout sizes Data from the root image; omit --data-size-mib')
     if args.target != 'bundle' and (args.serial or args.esp_files or args.dry_run):
         parser.error('--serial, --esp-files and --dry-run require bundle')
+    try:
+        settings = {}
+        if args.recipe:
+            with args.recipe.open('rb') as stream:
+                settings = tomllib.load(stream).get('settings', {})
+            if not isinstance(settings, dict):
+                raise ValueError('settings must be a TOML table')
+        deny_exec = desktop_exec_deny(settings)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     data_size = data_capacity(args.layout) if args.layout else args.data_size_mib or 51200
     output = args.output.resolve()
     if output.is_relative_to(REPO):
@@ -1176,7 +1188,7 @@ def main():
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
             *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
             '--memory-map', memory_map, '--data-seed', work / 'scratch-data.img', '--trust-cache', work / 'graphics.trustcache',
-            '--project-image', work / 'scratch-project.img')
+            '--project-image', work / 'scratch-project.img', '--recipe', work.parent / 'desktop.toml')
         return
     if args.target == 'graphics':
         graphics(output, inputs)
@@ -1241,7 +1253,7 @@ def main():
             run(sys.executable, __file__, 'collection', '--output', output, '--inputs', inputs, *mode)
         firmware(output, inputs, args.esp, memory_map=memory_map)
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, memory_map, args.development, args.root_image,
-                  args.project_image)
+                  args.project_image, deny_exec=deny_exec)
         return
     if args.target == 'kernel' and kernel.is_file():
         print(kernel)

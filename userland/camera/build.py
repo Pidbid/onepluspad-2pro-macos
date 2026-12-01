@@ -20,7 +20,7 @@ def build(output):
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
              '-fobjc-arc', '-fblocks', '-I', str(driver)]
-    for name in ('CameraClient', 'main', 'App'):
+    for name in ('CameraClient', 'main', 'App', 'MovieRecorder'):
         subprocess.run([cc, *flags, '-c', str(source / (name + '.m')), '-o', str(output / (name + '.o'))], check=True)
     app = output / 'install/Applications/ErhaiCamera.app/Contents'
     (app / 'MacOS').mkdir(parents=True, exist_ok=True)
@@ -35,8 +35,11 @@ def build(output):
     entitlement.write_bytes(plistlib.dumps({'com.unixnu.piano-camera.client': True}))
     for entry, binary, identifier in [('main', cli, 'org.unixnu.erhai-camera'),
                                       ('App', app / 'MacOS/ErhaiCamera', 'org.unixnu.ErhaiCamera')]:
+        movie = [str(output / 'MovieRecorder.o'), '-framework', 'AVFoundation',
+                 '-framework', 'CoreMedia'] if entry == 'App' else []
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1', '-syslibroot', sdk,
                         '-o', str(binary), str(output / 'CameraClient.o'), str(output / (entry + '.o')),
+                        *movie,
                         '-framework', 'AppKit', '-framework', 'Foundation', '-framework', 'CoreFoundation',
                         '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', identifier,

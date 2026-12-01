@@ -631,3 +631,261 @@ index 6e25e15..d0b3855 100644
    r.ok = true;
    return r;
  }
+--- a/package/PianoBluetooth/HciH4.h
++++ b/package/PianoBluetooth/HciH4.h
+@@ -203,6 +203,9 @@
+       }
+     }
+   }
++  // A new indicator initializes its header and payload state. Discard the
++  // partial packet when the controller starts a new physical stream.
++  void reset() { type_ = 0; }
+   const Stats &stats() const { return stats_; }
+ 
+  private:
+--- a/package/PianoBluetooth/BtBringup.h
++++ b/package/PianoBluetooth/BtBringup.h
+@@ -189,6 +189,14 @@
+   uint8_t *raw = nullptr;              // the loopback test's capture: raw bytes instead of the decoder
+   size_t rawCap = 0, rawHave = 0;
+   uint64_t backpressurePolls = 0;
++
++  // The cursor belongs to the buffer, including the temporary loopback target.
++  void setRawBuffer(uint8_t *buffer, size_t capacity)
++  {
++    raw = buffer;
++    rawCap = capacity;
++    rawHave = 0;
++  }
+ };
+ 
+ namespace detail {
+@@ -628,6 +636,7 @@
+   UartState &u = b.uart;
+   Port &p = b.port;
+   u = UartState();
++  p.setRawBuffer(nullptr, 0);  // firmware setup receives decoded events, even on a no-loopback restart
+   p.hw = &hw;
+   p.maxErrorPpm = o.maxClockErrorPpm;
+   auto failed = [&](int step, int error) {
+@@ -745,9 +754,7 @@
+     announce(hw, kStepLoopback, "the internal loopback: TX to RX, RFR to CTS (the pins are not the engine's yet)");
+     uint8_t pattern[48], echo[48] = {};
+     for (unsigned i = 0; i < sizeof pattern; ++i) pattern[i] = uint8_t(0x5a ^ (i * 29));
+-    p.raw = echo;
+-    p.rawCap = sizeof echo;
+-    p.rawHave = 0;
++    p.setRawBuffer(echo, sizeof echo);
+     int rc = portSend(p, pattern, sizeof pattern, 500);
+     const uint64_t deadline = hw.nowUs(hw.ctx) + 100000;
+     while (!rc && p.rawHave < sizeof echo && hw.nowUs(hw.ctx) < deadline) {
+@@ -757,7 +764,7 @@
+     u.loopBytes = sizeof pattern;
+     u.loopEchoed = unsigned(p.rawHave);
+     for (unsigned i = 0; i < sizeof pattern; ++i) u.loopMismatch += i >= p.rawHave || echo[i] != pattern[i];
+-    p.raw = nullptr;
++    p.setRawBuffer(nullptr, 0);
+     if (rc) return failed(kStepLoopback, rc);
+     if (u.loopMismatch) return failed(kStepLoopback, kBtLoopback);
+     portStopRx(p);
+@@ -779,7 +786,6 @@
+   }
+   hw.udelay(hw.ctx, 200);
+   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
+-  p.raw = nullptr;
+   for (unsigned i = 0; i < 4; ++i) u.drained += unsigned(portPoll(p));
+   p.evHead = p.evCount = 0;
+   p.dec.reset();
+--- a/package/PianoBluetooth/PianoBluetooth.cpp
++++ b/package/PianoBluetooth/PianoBluetooth.cpp
+@@ -986,6 +986,7 @@
+   bool fWant = false, fSuspended = false, fJoined = false;
+   unsigned fRuns = 0;
+   bool fTransport = false, fPowerRequest = false;
++  bool fRestartAfterTxError = false;
+   int fBootError = EAGAIN;
+   IOService *fRadio = nullptr;
+   uint64_t fNextStats = 0;
+@@ -1145,12 +1146,6 @@
+ 
+ void PianoBluetooth::transportResult()
+ {
+-  if (!fBootError) {
+-    gB.port.raw = gStream;
+-    gB.port.rawCap = sizeof gStream;
+-    // A repeated boot/power query must not discard bytes already in flight.
+-    if (!gB.port.rawHave) fObserved = 0;
+-  }
+   qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
+   setProperty("piano-bt-host-ready", fBootError == 0);
+   note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS disabled)", fBootError ? "unavailable" : "ready", fBootError);
+@@ -1252,6 +1247,7 @@
+     traceRx();
+     if (rc && rc != kBtCancelled) {
+       fBootError = EIO;
++      fRestartAfterTxError = true;
+       note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
+       safeOff(gB, gHw, bringupOptions(4, false));
+       qbt_transport_power_result(false, EIO, nullptr, kOperBaud);
+@@ -1364,7 +1360,7 @@
+   unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
+   fBootError = EIO;
+   ++fRuns;
+-  note("levels 2..%u: climb %u%s", level, fRuns, fRuns > 1 ? " (after a wake)" : "");
++  note("levels 2..%u: climb %u", level, fRuns);
+   if (!mapWindows()) {
+     stage(-200, "levels 2+: the windows could not be mapped; nothing was written");
+     if (fTransport) transportResult();
+@@ -1439,7 +1435,17 @@
+   if (!rc) stage(int32_t(level * 100 + 99), "the ladder reached its level");
+   fBootError = !rc && level == 4 && gB.setup.step == kStepLocalVersion ? 0 : EIO;
+   if (fTransport) {
+-    if (fBootError) safeOff(gB, gHw, bringupOptions(4, false));
++    if (fBootError) {
++      safeOff(gB, gHw, bringupOptions(4, false));
++    } else {
++      // The UART loopback and the previous controller session owned different
++      // byte streams. Start the host endpoint empty before publishing readiness.
++      gB.port.setRawBuffer(gStream, sizeof gStream);
++      fObserved = 0;
++      fLeMask.reset();
++      fTxDecoder.reset();
++      fRxDecoder.reset();
++    }
+     transportResult();
+   }
+ }
+@@ -1468,15 +1474,17 @@
+   for (;;) {
+     while (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError)))
+       IOLockSleep(fLock, &fWant, THREAD_UNINT);
+-    if (fWant) {
++    if (fWant || (fPowerRequest && fRestartAfterTxError)) {
++      // A runtime TX error powered off an otherwise initialized controller.
++      // One explicit power request may bring it back. Failed bring-up stays off.
++      fRestartAfterTxError = false;
++      fPowerRequest = false;
+       fWant = false;
+       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
+       levels();
+       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up end error=%d", fBootError);
+-    }
+-    // A BlueTool request on an initialized controller only acknowledges the
+-    // current result. It never races or repeats firmware download.
+-    if (fPowerRequest) {
++    } else if (fPowerRequest) {
++      // Ordinary queries report the current transport result without resetting it.
+       fPowerRequest = false;
+       transportResult();
+     }
+@@ -1495,8 +1503,7 @@
+   IOLockLock(fLock);
+   const bool wasUp = gB.up;
+   safeOff(gB, gHw, bringupOptions(gArgs.level, false));
+-  gB.port.raw = nullptr;
+-  gB.port.rawHave = 0;
++  gB.port.setRawBuffer(nullptr, 0);
+   fObserved = 0;
+   fBootError = ENETDOWN;
+   fSuspended = true;
+--- a/package/PianoBluetooth/tests/bt_host.cpp
++++ b/package/PianoBluetooth/tests/bt_host.cpp
+@@ -359,6 +359,37 @@
+   }
+ }
+ 
++// A power loss can cut an ACL or a mask command at any byte, including the
++// middle of the header. The next controller gets a clean H4 stream.
++static void testLeMaskRestart()
++{
++  const std::vector<uint8_t> mask = {1, 1, 0x20, 8, 0x1f, 0x10, 0, 0, 0, 0, 0, 0};
++  std::vector<uint8_t> acl = {2, 0x40, 0x20, 12, 0};
++  acl.insert(acl.end(), mask.begin(), mask.end());
++  for (const auto &packet : {acl, mask}) {
++    for (size_t cut = 1; cut < packet.size(); ++cut) {
++      H4LeMaskPatcher patcher;
++      auto sink = [](const H4LeMaskPatcher::Seen &) {};
++      std::vector<uint8_t> warmup = mask;
++      warmup.push_back(0x99);
++      patcher.patch(warmup.data(), warmup.size(), true, sink);
++      std::vector<uint8_t> fragment = packet;
++      patcher.patch(fragment.data(), cut, true, sink);
++      patcher.reset();
++
++      std::vector<uint8_t> fresh = {1, 3, 0x0c, 0}; // HCI_Reset
++      fresh.insert(fresh.end(), acl.begin(), acl.end());
++      fresh.insert(fresh.end(), mask.begin(), mask.end());
++      auto expected = fresh;
++      expected[expected.size() - 8] = 0x5f;
++      expected[expected.size() - 7] = 0x18;
++      patcher.patch(fresh.data(), fresh.size(), true, sink);
++      CHECK(fresh == expected);
++      CHECK(patcher.stats().patched == 2 && patcher.stats().masks == 2 && patcher.stats().resyncs == 1);
++    }
++  }
++}
++
+ // ------------------------------------------------------------------------------------------------------------ QCA codec
+ static void testCodec()
+ {
+@@ -661,6 +692,7 @@
+   testUartPlan();
+   testH4();
+   testLeMask();
++  testLeMaskRestart();
+   testCodec();
+   testSetup();
+   testRcgTable();
+--- a/package/PianoBluetooth/tests/bt_bringup_host.cpp
++++ b/package/PianoBluetooth/tests/bt_bringup_host.cpp
+@@ -494,6 +494,7 @@
+   // Level 3: the five votes, the engine at 115200 first, the loopback, the pins after it.
+   CHECK(b.g(kGccQup2Vote) == kVoteBits && gB.uart.added == kVoteBits && b.unclocked == 0);
+   CHECK(gB.uart.loopEchoed == 48 && gB.uart.loopMismatch == 0 && b.loopBytes == 48);
++  CHECK(!gB.port.raw && !gB.port.rawCap && !gB.port.rawHave);
+   CHECK(gB.uart.clock.sourceHz == 7372800 && gB.uart.clock.divider == 4 && gB.uart.dfs == dfs);
+   CHECK(dfs ? b.rcgWrites == 0 : gB.uart.rcgProgrammed);
+   CHECK(!b.chip.junk && b.garbage == 0 && b.lostBeforeReady == 0);   // nothing reached the controller unframed or too early
+@@ -545,6 +546,16 @@
+     Options o = options(3);
+     o.loopback = false;
+     CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.loopBytes == 0);
++  }
++  {   // After a TX failure, setup must receive events even with loopback disabled.
++    Board b;
++    Options o = options(4);
++    o.loopback = false;
++    uint8_t oldRaw[48] = {};
++    gB.port.setRawBuffer(oldRaw, sizeof oldRaw);
++    gB.port.rawHave = sizeof oldRaw;
++    CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && b.loopBytes == 0);
++    CHECK(gB.setup.step == kStepLocalVersion && !gB.port.raw && !gB.port.rawCap && !gB.port.rawHave);
+   }
+   {   // 115200 only: the RCG stays at 7.3728 MHz, no peripheral frame
+     Board b;
+@@ -731,5 +742,6 @@
+   bool complete = true;
+   unsigned triggers = 0, sleeps = 0, delays = 0, delayedUs = 0;
+-  uint32_t lastAddr = 0, lastData = 0, lastWait = 0;
++  uint32_t lastAddr = 0, lastData = 0, lastWait = 0, lastEnable = 0;
++  uint32_t lastMsgid[3] = {};
+ };
+ static void testRsc()
+@@ -754,4 +766,7 @@
+         x->lastData = x->regs[at + x->l.cmdData];
+         x->lastWait = x->regs[at + x->l.waitForCmpl];
++        x->lastEnable = x->regs[at + x->l.cmdEnable];
++        for (unsigned slot = 0; slot < 3; ++slot)
++          x->lastMsgid[slot] = x->regs[at + slot * x->l.cmdStride + x->l.cmdMsgid];
+         if (x->complete) x->regs[x->l.irqStatus] |= 1u << t;
+       }
+@@ -767,5 +782,8 @@
+   const uint32_t at = m.l.tcsStride * 2;
+   CHECK(m.regs[at + m.l.cmdAddr] == 0x30108 && m.regs[at + m.l.cmdStride * 2 + m.l.cmdAddr] == 0x30104);
+-  CHECK(m.regs[at + m.l.cmdStride + m.l.cmdData] == 1800 && m.lastWait == 7 && m.regs[at + m.l.control] == 0);
++  CHECK(m.regs[at + m.l.cmdStride + m.l.cmdData] == 1800 && m.regs[at + m.l.control] == 0);
++  // Erhai Linux 658c139d, rpmh-rsc.c __tcs_buffer_write(): request a write response per enabled slot.
++  CHECK(m.lastWait == 0 && m.lastEnable == 7);
++  for (uint32_t msgid : m.lastMsgid) CHECK(msgid == 0x10108);
+   // the reclaim leaves CMD_ENABLE, WAIT_FOR_CMPL and CONTROL at 0: what PianoA830's idle test reads (P17)
+   CHECK(m.regs[at + m.l.cmdEnable] == 0 && m.regs[at + m.l.waitForCmpl] == 0 && !(m.regs[m.l.irqStatus] & 4u));

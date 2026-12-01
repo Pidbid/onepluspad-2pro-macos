@@ -105,9 +105,24 @@ Ubuntu 与 Android 通过已有的 `erhai-switch` 切换时，需要同步更新
 | USB-C | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换。设备模式下的开发配置提供实时内核日志、用户态串口、键鼠输入及 CDC-NCM 文件传输 |
 | 视频解码 | Iris VPU 3.5 驱动和 VideoToolbox 接入已有；默认不接管 VideoToolbox（`piano-video-vt=0`），1080p H.264/HEVC 播放还有问题 |
 | 外接显示器 | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 |
-| 相机 | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；不含自动对焦、录像或系统通用摄像头接口 |
+| 相机 | 专用 `ErhaiCamera.app` / `erhai-camera` 前后摄固定焦点 PNG 抓帧；App 可将预览帧写入无声 Motion JPEG 影片（待真机验证）。自动对焦和系统通用摄像头接口仍缺失 |
 | 手电筒 | 后置四通道开关，默认 400 mA，最高 1000 mA；`piano-torch` 命令行控制 |
 | 温度 | 硬件温度读数 |
+
+## 蓝牙连接验证
+
+BrcmPatchRAM 在固件上传后把 USB 控制器交给系统驱动；IntelBluetoothFirmware 也在初始化成功后才发布 `FirmwareLoaded`。一加平板的 WCN7860 通过 UART 传输 H4。这里需要核对的交接点是固件初始化成功、UART 自检数据清空、H4 解析器回到包起点，然后才向 macOS 报告就绪。已运行的控制器收到普通电源查询时应保留正在传输的包。 [BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM/blob/65389020769837e92e9fb939bac34bd9a3e25bb2/README.md#L267-L284) · [IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/blob/a414375505fa3b014be32f8fca31b5bbfdf9f10f/IntelBluetoothFirmware/IntelBluetoothFirmware.cpp#L81-L102)
+
+在已装入本分支内核与用户态程序的平板上，让待测 BLE 外设进入可发现、可连接状态。在 macOS 终端执行下面两步。将第二条命令里的 `DEVICE_UUID` 换成第一条中该外设的 `peer=` 值。
+
+```sh
+/opt/erhai/libexec/piano-bt-probe --le-list 15
+/opt/erhai/libexec/piano-bt-probe --le-connect DEVICE_UUID 30
+```
+
+看到 `connected=1` 表示 CoreBluetooth 已报告连接成功；随后 `discovered=N` 给出返回的 GATT 服务数。探针结束时会释放自己的连接。如果外设提供已知的可读特征，可用 `--le-read DEVICE_UUID SERVICE_UUID CHARACTERISTIC_UUID 30` 测试一次读取。输出只显示字节数。受保护的特征可能触发 macOS 配对提示，普通读取成功只能证明 GATT 可用。
+
+超时或失败时记录最后一个 `stage=`、错误域与错误码。可在初次启动和系统唤醒后对同一外设分别运行。要验收键鼠，还需在系统设置中配对、确认实际按键或移动，并验证唤醒后重连；经典蓝牙耳机需单独验证配对和音频播放。分享日志前删去外设名称和设备 UUID。
 
 ## 名字的来历
 
