@@ -33,14 +33,13 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# The static cryptex union and offline local login do not use these services.
-OFFLINE_SERVICES = ('com.apple.security.cryptexd', 'com.apple.apsd')
+APSD = 'com.apple.apsd'
 
 # System-domain jobs with no hardware or network behind them on this tablet. The same Data seed
 # becomes the installed system, so Spotlight indexing (mds.index, mds.scan) stays on.
 DESKTOP_DISABLED = (
     'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.audiomxd', 'com.apple.AppSSODaemon', *OFFLINE_SERVICES,
+    'com.apple.audiomxd', 'com.apple.AppSSODaemon',
     'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
     'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
 )
@@ -114,11 +113,37 @@ def keybag_grace():
     yield COMPUTERS + '/guest.plist', plistlib.dumps(guest, fmt=plistlib.FMT_BINARY), 0o600, 0, 0
 
 
+def apple_account_services(settings):
+    enabled = settings.get('apple_account_services', False)
+    if not isinstance(enabled, bool):
+        raise ValueError('apple_account_services must be a TOML boolean')
+    return enabled
+
+
+def desktop_exec_deny(settings):
+    # k27 falls back to denying mobileactivationd when this argument is absent.
+    paths = ['/usr/libexec/watchdogd', '/usr/libexec/PerfPowerServices']
+    if not apple_account_services(settings):
+        paths.insert(0, '/usr/libexec/mobileactivationd')
+    return 'k27-deny-exec=' + ','.join(paths)
+
+
+def offline_services(settings):
+    # The static cryptex union does not use cryptexd in either profile.
+    if apple_account_services(settings):
+        return ('com.apple.security.cryptexd',)
+    return ('com.apple.security.cryptexd', APSD)
+
+
 def launchd_overrides(settings, previous):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
     if settings.get('auto_login'):
-        disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
+        disabled.update(dict.fromkeys((*DESKTOP_DISABLED, *offline_services(settings)), True))
+    if apple_account_services(settings):
+        for label in (APSD, 'com.apple.mobileactivationd'):
+            if disabled.get(label) is True:
+                del disabled[label]
     if settings.get('disable_fskitd', False):
         disabled['com.apple.filesystems.fskitd'] = True
     else:
@@ -148,7 +173,7 @@ def files(settings, originals):
         yield script, (Path(__file__).parent / 'bringup/offline-services.sh').read_bytes(), 0o755, 0, 0
         yield updated('Library/LaunchDaemons/' + label + '.plist', {
             'Label': label, 'RunAtLoad': True,
-            'ProgramArguments': ['/bin/sh', '/' + script, *OFFLINE_SERVICES],
+            'ProgramArguments': ['/bin/sh', '/' + script, *offline_services(settings)],
             'StandardErrorPath': '/dev/console',
         })
     if skips_setup(settings):

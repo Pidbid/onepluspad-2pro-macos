@@ -30,6 +30,35 @@ The results are `boot-persistent.img`, `desktop/volumes/root.img` for the dedica
 
 The default profile creates the local account `erhai` with the initial password `yzddmr6`, enables automatic login and skips Setup Assistant, so the tablet starts straight into the desktop. To supply account options or additional files, pass `--recipe /path/to/private.toml`. The output contains account data and locally assembled Apple and vendor components. Keep it private. The build creates files on the host and performs no device operations.
 
+### Experiment with Apple Account services
+
+The default desktop blocks execution of `/usr/libexec/mobileactivationd` through its kernel boot arguments and disables `com.apple.apsd` in the Data seed's launchd settings. The experimental recipe removes both restrictions. Keep your existing private desktop recipe and its local account settings. Add the Boolean below to `[settings]`, adding only the key if the table already exists.
+
+```toml
+[settings]
+apple_account_services = true
+```
+
+Build a volatile Data desktop in a fresh output directory. The resulting `boot.img` is suitable for a temporary boot. Existing installed Data volumes do not migrate automatically. When repackaging the seed with the lower-level `tools/build boot --data-seed …`, pass the same `--recipe` that produced it so the boot arguments match the seed settings.
+
+```sh
+tools/build desktop --inputs /path/to/inputs --output /path/to/new-account-test \
+  --recipe /path/to/private.toml --reset-after 0
+```
+
+After a temporary boot, these commands on the tablet show the apsd override and the current state of each service without requesting account credentials.
+
+```sh
+launchctl print-disabled system | grep -F '"com.apple.apsd"'
+for label in com.apple.apsd com.apple.mobileactivationd; do
+  launchctl print "system/$label" | awk -v label="$label" '/^[[:space:]]*state = / {print label, $0; exit}'
+done
+```
+
+The upstream kernel patch records a `mobileactivationd` crash every 15 seconds with `Failed to validate OIC` and `Invalid UIK/UCRT` from `dealwith_activation`. This is why the default profile blocks the process. If that loop recurs on the tablet, end the experiment and use a temporary image built with the default profile. [Upstream patch 0035](https://raw.githubusercontent.com/Droid-VM/macOS-DroidVM/abcbc18f4791b9cd4a3b2a52c92ef8382435376d/patches/xnu-12377/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch)
+
+An empty result from the first command means launchd lists no explicit override for apsd. Services can start on demand, and these checks show their current state. The experiment retains the other service restrictions. The tablet still lacks a Secure Enclave and an AppleKeyStore keybag. Apple Account sign-in, iCloud and App Store access remain unverified on hardware.
+
 ## Load the desktop from the ESP
 
 The `boot` and `desktop` targets reset after 300 seconds by default. Use `--reset-after 0` for continuous operation. The boot guard checks at 180 seconds whether WindowServer has executed, and an early failure returns to the default Ubuntu system on reset.

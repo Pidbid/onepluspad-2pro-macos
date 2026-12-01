@@ -14,6 +14,9 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 IMAGE = REPO / 'image'
+sys.path.insert(0, str(IMAGE))
+from seed_settings import apple_account_services
+
 COMPONENTS = {'OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache',
               'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache'}
 
@@ -71,11 +74,14 @@ def prepare_guest(work, inputs, guest):
 
 def build(output, inputs, recipe, size):
     """size: the Data capacity in MiB, or a function of the assembled root.img that returns it."""
+    settings = tomllib.loads(recipe.read_text()).get('settings', {}) if recipe else {}
+    account_policy = b'1\n' if apple_account_services(settings) else b'0\n'
     source_lock = REPO / 'pins/apple.lock.toml'
     lock = tomllib.loads(source_lock.read_text())
     build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
     version = build_pin['desktop_collection']['build']
     work = output / 'volumes'
+    policy_stamp = work / '.apple-account-services'
     work.mkdir(parents=True, exist_ok=True)
     cache = work / 'apple' / version
     cache.mkdir(parents=True, exist_ok=True)
@@ -116,9 +122,14 @@ def build(output, inputs, recipe, size):
                 subprocess.run([sys.executable, IMAGE / 'assemble_root.py', images['OS'], work / 'systemos.img', work],
                                check=True, env=env)
             mib = size(work / 'root.img') if callable(size) else size
-            if (work / 'data.img').is_file() and (work / 'data.img').stat().st_size != mib << 20:
-                for stale in ('data.img', 'scratch-data.img'):
-                    (work / stale).unlink(missing_ok=True)
+            data = work / 'data.img'
+            packed = work / 'scratch-data.img'
+            if not (data.is_file() and packed.is_file() and data.stat().st_size == mib << 20
+                    and policy_stamp.is_file() and policy_stamp.read_bytes() == account_policy):
+                # Invalidate the old policy first, even if rebuilding stops after publishing one image.
+                policy_stamp.unlink(missing_ok=True)
+                data.unlink(missing_ok=True)
+                packed.unlink(missing_ok=True)
         finished = {'SystemOS': ['systemos.img'], 'Data': ['data.img', 'scratch-data.img'],
                     'Project': ['project.img', 'scratch-project.img']}[volume]
         if all((work / name).is_file() for name in finished) or (volume == 'Project' and not recipe):
@@ -130,6 +141,8 @@ def build(output, inputs, recipe, size):
         if volume == 'Data':
             command += ['--size-mib', str(mib)]
         subprocess.run(command, check=True, env=env)
+        if volume == 'Data':
+            policy_stamp.write_bytes(account_policy)
     if not (work / 'apple.trustcache').is_file():
         subprocess.run([sys.executable, IMAGE / 'apple_trust.py', cache, work / 'apple.trustcache'],
                        check=True, env=env)
