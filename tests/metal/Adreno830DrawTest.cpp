@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "Adreno830Draw.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
+using namespace adreno830;
+using nm::pm4_a830::A830IbBuilder;
+
+struct Stream {
+    std::map<unsigned, unsigned> regs;
+    std::vector<std::vector<uint32_t>> draws;
+    std::vector<unsigned> events;
+    explicit Stream(const A830IbBuilder &ib) {
+        const auto &words = ib.words();
+        for (size_t k = 0; k < words.size();) {
+            const auto h = words[k++];
+            assert(pkt_is_type4(h) || pkt_is_type7(h));
+            const unsigned n = pkt_is_type4(h) ? type4_pkt_size(h) : type7_pkt_size(h);
+            assert(k + n <= words.size());
+            const auto *w = words.data() + k;
+            if (pkt_is_type4(h)) {
+                for (unsigned i = 0; i < n; ++i) regs[type4_pkt_offset(h) + i] = w[i];
+            } else if (cp_type7_opcode(h) == CP_CONTEXT_REG_BUNCH) {
+                assert(!(n & 1));
+                for (unsigned i = 0; i < n; i += 2) regs[w[i]] = w[i + 1];
+            } else if (cp_type7_opcode(h) == CP_DRAW_INDX_OFFSET || cp_type7_opcode(h) == CP_DRAW_INDIRECT_MULTI) {
+                draws.emplace_back(w, w + n);
+                events.push_back(CP_DRAW_INDX_OFFSET);
+            } else if (cp_type7_opcode(h) == CP_EVENT_WRITE7 && (w[0] & 255) == CCU_RESOLVE) {
+                events.push_back(CCU_RESOLVE);
+            } else if (cp_type7_opcode(h) == CP_BLIT) {
+                events.push_back(CP_BLIT);
+            }
+            k += n;
+        }
+    }
+};
+
+struct Scene {
+    DrawState state;
+    A830IbBuilder ib;
+    NmResourceDescriptor res[6]{};
+    NmRenderPassBeginPayload pass{};
+    NmRenderPipelinePayload p{};
+    Scene() {
+        assert(ib.emit_ib1_preamble() == NM_EMIT_OK);
+        for (unsigned i = 0; i < 6; ++i) {
+            res[i].token.kind = i == 0 ? NM_RES_TEXTURE_2D : i < 3 ? NM_RES_SHADER_BINARY : NM_RES_BUFFER;
+            res[i].gpu_addr.va = 0x123400000ull + i * 0x20000;
+            res[i].gpu_addr.size_bytes = 0x10000;
+        }
+        res[0].width = res[0].height = 128;
+        res[0].stride_bytes = 512;
+        res[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        res[0].visibility.capability_flags = NM_VIS_GMEM_APPROVED_BY_BACKEND;
+        pass.color_count = pass.sample_count = pass.reserved = 1;
+        pass.render_width = pass.render_height = 128;
+        pass.colors[0] = {.va = res[0].gpu_addr.va, .size_bytes = 65536, .width = 128, .height = 128,
+            .stride_bytes = 512, .array_pitch_bytes = 65536, .pixel_format = NM_FMT_BGRA8_UNORM,
+            .load_action = NM_LOAD_ACTION_CLEAR, .store_action = NM_STORE_ACTION_STORE,
+            .clear_value = {fui(1.f), fui(0.5f), 0, fui(1.f)}, .sample_count = 1};
+        p.vs_va = res[1].gpu_addr.va;
+        p.fs_va = res[2].gpu_addr.va;
+        p.vs_instrlen = p.fs_instrlen = 1;
+        p.vs_full_regs = 2;
+        p.fs_full_regs = 1;
+        p.vs_constlen_vec4s = 8;
+        p.fs_constlen_vec4s = 4;
+        p.vpc_stride = 4;
+        p.vs_out_count = p.sample_count = 1;
+        p.vs_out_reg[0] = 0xf04;
+        p.psize_loc = 255;
+        p.vfd_instance_regid = p.ps_ij_persp_pixel_regid = 0xfc;
+        p.color_write_mask = 15;
+        p.mrt0_format = NM_FMT_BGRA8_UNORM;
+    }
+    NmEmitStatus run(uint16_t op, const void *data = nullptr, uint32_t bytes = 0,
+                     std::initializer_list<uint64_t> args = {}, unsigned ref = 0) {
+        NmCommandRecord c{.opcode = op, .pass_id = 1, .resource_start = ref, .resource_count = unsigned(ref != 0), .payload_bytes = bytes};
+        std::copy(args.begin(), args.end(), c.inline_args);
+        uint8_t payload[1025];
+        if (data) std::memcpy(payload + 1, data, bytes);
+        return draw(state, ib, c, data ? payload + 1 : nullptr, res, 6);
+    }
+    void start() { assert(run(1, &pass, sizeof pass) == NM_EMIT_OK); }
+    void bind() { assert(run(42, &p, sizeof p) == NM_EMIT_OK); }
+    void triangle() { assert(run(40, nullptr, 0, {3, 3ull << 32, 1}) == NM_EMIT_OK); }
+    void end() { assert(run(2) == NM_EMIT_OK && !state.passId); }
+};
+
+int main() {
+    Scene t;
+    t.start();
+    t.bind();
+    t.triangle();
+    t.end();
+    Stream stream(t.ib);
+    assert(stream.events == std::vector<unsigned>({CP_BLIT, CP_DRAW_INDX_OFFSET}));
+    assert(stream.draws.size() == 1 && stream.draws[0].size() == 3 && stream.draws[0][1] == 1 && stream.draws[0][2] == 3);
+    assert((stream.draws[0][0] & 63) == DI_PT_TRILIST);
+    assert(stream.regs.at(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == 255 && stream.regs.at(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + 1) == 128);
+    assert(stream.regs.at(REG_A6XX_SP_VS_BASE + 1) == 1 && stream.regs.at(REG_A6XX_SP_VS_OUTPUT_REG(0)) == 0xf04);
+    assert(stream.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 3) == fui(-64.f));
+    assert(stream.regs.at(REG_A6XX_RB_PS_OUTPUT_MASK) == 15);
+    printf("Gen8 BGRA8 triangle: %u dwords, %zu distinct registers\n", t.ib.word_count(), stream.regs.size());
+
+    Scene g;
+    g.pass.render_mode = NM_RENDER_MODE_GMEM;
+    g.start(); g.bind(); g.triangle(); g.end();
+    assert(Stream(g.ib).events == std::vector<unsigned>({CCU_RESOLVE, CP_DRAW_INDX_OFFSET, CCU_RESOLVE}));
+    g.pass.render_width = 127;
+    assert(g.run(1, &g.pass, sizeof g.pass) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+    Scene b;
+    b.res[5].token.kind = NM_RES_TEXTURE_2D;
+    b.res[5].width = b.res[5].height = 64;
+    b.res[5].layout = NM_LAYOUT_TILED_6_3;
+    b.res[5].pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    b.res[5].stride_bytes = 256;
+    b.pass.render_width = b.pass.render_height = 64;
+    b.pass.has_depth_stencil = 1;
+    b.pass.stencil_clear_value = 42;
+    b.pass.depth_stencil = {.va = b.res[5].gpu_addr.va, .size_bytes = 65536, .width = 64, .height = 64,
+        .stride_bytes = 256, .array_pitch_bytes = 24576, .pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8,
+        .layout = NM_LAYOUT_TILED_6_3, .load_action = 2, .store_action = 1, .clear_value = {fui(1.f)}, .sample_count = 1};
+    b.start();
+    b.p.vfd_vertex_regid = 0xfc;
+    b.p.blend_enable = 1;
+    b.p.src_rgb_factor = NM_BLEND_SRC_ALPHA;
+    b.p.dst_rgb_factor = NM_BLEND_ONE_MINUS_SRC_ALPHA;
+    b.p.src_alpha_factor = NM_BLEND_ONE;
+    b.p.vs_out_count = 2;
+    b.p.num_nonpos_var = b.p.pos_loc = 4;
+    b.p.vpc_stride = 8;
+    struct Extended { NmRenderPipelinePayload p; NmRenderPipelineMrtExtPayload m; NmRenderPipelineLinkageExtPayload l; NmRenderPipelineExt2Payload x; } full{};
+    full.p = b.p;
+    full.m.mrt_count = 1;
+    full.m.fs_depth_regid = full.m.fs_smask_regid = 0xfc;
+    full.m.mrts[0] = {.pixel_format = NM_FMT_BGRA8_UNORM, .color_write_mask = 15, .blend_enable = 1, .src_rgb_factor = 4, .dst_rgb_factor = 5};
+    auto &l = full.l;
+    l.flags = NM_LINK_FLAG_HAS_VARMASK | NM_LINK_FLAG_NEED_PIXLOD;
+    l.sp_out_reg_count = l.sp_vpc_dst_count = 1;
+    l.layer_loc = l.viewport_loc = l.viewid_loc = l.primid_loc = 255;
+    l.fs_face_regid = l.fs_sample_id_regid = l.fs_sample_mask_in_regid = l.fs_coord_xy_regid = l.fs_coord_zw_regid = l.fs_stencilref_regid = 0xfc;
+    std::fill_n(l.fs_ij_regid + 1, 6, 0xfc);
+    l.vs_out_reg[0] = 0x0f040f00;
+    l.vs_vpc_dst[0] = 0x400;
+    l.varmask[0] = 15;
+    assert(b.run(42, &full, sizeof full) == NM_EMIT_OK);
+    NmDepthStencilPayload ds{.depth_test_enable = 1, .depth_write_enable = 1, .depth_compare_func = 1, .stencil_enable = 1};
+    assert(b.run(45, &ds, sizeof ds) == NM_EMIT_OK);
+    NmViewportScissorPayload vp{.origin_x = 2, .width = 48, .height = 56, .zfar = 1,
+        .scissor_x = 7, .scissor_y = 13, .scissor_w = 24, .scissor_h = 24, .viewport_count = 1,
+        .guardband_horz = 446, .guardband_vert = 446};
+    assert(b.run(43, &vp, sizeof vp) == NM_EMIT_OK);
+    assert(b.run(46, nullptr, 0, {fui(0.25f), 0}) == NM_EMIT_OK);
+    assert(b.run(54, nullptr, 0, {fui(0.125f), 0, NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN}) == NM_EMIT_OK);
+    NmFsPrefetchPayload pf{.count = 1};
+    pf.cmds[0] = {.samp_bindless_id = 160, .tex_bindless_id = 32, .wrmask = 15, .bindless = 1, .cmd = TEX_PREFETCH_SAM};
+    assert(b.run(51, &pf, sizeof pf) == NM_EMIT_OK);
+    NmVertexInputPayload input{.binding_count = 1, .attr_count = 1};
+    input.bindings[0] = {.va = b.res[3].gpu_addr.va, .size_bytes = 256, .stride = 16};
+    input.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+    assert(b.run(44, &input, sizeof input) == NM_EMIT_OK);
+    assert(b.run(48, nullptr, 0, {0, b.res[4].gpu_addr.va}, 4) == NM_EMIT_OK);
+    assert(b.run(49, nullptr, 0, {4, 0, b.res[4].gpu_addr.va, 32}, 4) == NM_EMIT_OK);
+    const uint32_t imm = 42;
+    assert(b.run(47, &imm, 4, {0, 2}) == NM_EMIT_OK);
+    assert(b.run(41, nullptr, 0, {b.res[3].gpu_addr.va + 256, 3, (2ull << 32) | 3, 1, 6}, 3) == NM_EMIT_OK);
+    assert(b.run(52, nullptr, 0, {b.res[3].gpu_addr.va, (2ull << 32) | 3, 16}, 3) == NM_EMIT_OK);
+    assert(b.run(53, nullptr, 0, {b.res[3].gpu_addr.va, b.res[4].gpu_addr.va, 3, (1ull << 32) | 3, 20}) == NM_EMIT_OK);
+    assert(b.run(53, nullptr, 0, {b.res[3].gpu_addr.va, b.res[4].gpu_addr.va + 65520, 3, (1ull << 32) | 3, 20}) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    assert(b.run(41, nullptr, 0, {b.res[3].gpu_addr.va + 65532, 3, (2ull << 32) | 3, 1, 6}, 3) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    b.end();
+    Stream q(b.ib);
+    assert(q.draws.size() == 3 && q.draws[0].size() == 7 && q.draws[0][6] == 3 && q.draws[1].size() == 6 && q.draws[2].size() == 9);
+    assert(q.regs.at(REG_A6XX_RB_A2D_CLEAR_COLOR_DW0) == 42);
+    assert(q.regs.at(REG_A6XX_RB_STENCIL_BUFFER_BASE) == uint32_t(b.res[5].gpu_addr.va + 16384));
+    assert(q.regs.at(REG_A6XX_SP_VS_VPC_DEST_REG(0)) == 0x400);
+    assert(q.regs.at(REG_A6XX_VFD_VERTEX_BUFFER_BASE(0) + 2) == 256);
+    assert(q.regs.at(REG_A8XX_SP_MRT_BLEND_CNTL(0)) & 1);
+    assert(q.regs.at(REG_A6XX_RB_BLEND_CONSTANT_RED_FP32) == fui(0.25f));
+    assert(q.regs.at(REG_A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(0)) == ((32u << 16) | 160u));
+    assert(q.regs.at(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) == ((13u << 16) | 7u));
+    Scene u;
+    auto &rt = u.pass.colors[0];
+    auto &res = u.res[0];
+    NmA830Ubwc5Layout layout{};
+    assert(nm_a830_compute_ubwc5_layout(128, 128, rt.pixel_format, 1, 1, 1, &layout) == NM_EMIT_OK);
+    res.visibility.capability_flags = NM_VIS_UBWC_APPROVED_BY_BACKEND;
+    res.layout = rt.layout = NM_LAYOUT_UBWC_4;
+    res.gpu_addr.size_bytes = rt.size_bytes = layout.total_bo_bytes;
+    u.start(); u.bind(); u.triangle(); u.end();
+    Stream ubwc(u.ib);
+    assert(ubwc.regs.at(REG_A6XX_RB_MRT_BASE(0)) == uint32_t(rt.va + layout.pixel_offset));
+    assert(ubwc.regs.at(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0)) == uint32_t(rt.va));
+    printf("Single-tile GMEM + full reflection, tiled Z/S, indexed and both indirect paths passed\n");
+}

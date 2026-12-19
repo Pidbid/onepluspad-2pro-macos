@@ -45,8 +45,14 @@ int main(int argc, char **argv)
         ok = r.constant_data_offset >= code && r.constant_data_offset <= r.binary_bytes &&
              r.constant_data_size <= r.binary_bytes - r.constant_data_offset;
     if (ok && !std::strcmp(argv[2], "scale_and_offset")) {
-        ok = r.stage == NM_AIR_STAGE_COMPUTE && r.binding_count == 3 && r.local_size[0] == 64 &&
-             r.local_size[1] == 1 && r.local_size[2] == 1;
+        ok = r.stage == NM_AIR_STAGE_COMPUTE && r.binding_count == 3;
+        if (req.metallib_bytes) {
+            // No local-size override: the preamble reads local_group_size_xyz from the driver UBO.
+            ok = ok && r.cs_driver_ubo_idx < 16 && r.cs_driver_ubo_dwords >= 11 &&
+                 r.cs_driver_ubo_dwords <= 16 && r.cs_wgsize_constid == NM_AIR_INVALID_REGID;
+        } else {
+            ok = ok && r.local_size[0] == 64 && r.local_size[1] == 1 && r.local_size[2] == 1;
+        }
         for (unsigned i = 0; ok && i < 3; ++i) {
             const auto &b = r.bindings[i];
             ok = b.metal_index == i && b.desc_slot == i && !b.desc_set &&
