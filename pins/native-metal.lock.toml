@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Elden gpu-metal/native-metal-a830/UPSTREAM-PIN.json pairs this schema with its Gen8 emitter.
+[native_metal]
+url = "https://github.com/UniXNU/NativeMetal.git"
+commit = "ed1ac63e1560812135eeaf1ef1be6c9f80560351"
+
+[elden]
+url = "https://github.com/Thxsry/unixnu-elden.git"
+commit = "dc8756a7057618a7da4c5b40a4dac31a09c6be9b"

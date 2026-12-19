@@ -1378,6 +1378,26 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-a830-fill"
+paths = ["pins/native-metal.lock.toml", "tools/erhai-build-a830.sh", "tools/erhai-a830-fill.cpp",
+         "tests/metal/a830_fill", "drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4/",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h"]
+needs = ["NATIVE_METAL_SOURCE", "ELDEN_SOURCE"]
+run = '''
+bash tools/erhai-build-a830.sh
+kit=drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+cc -std=c11 "${flags[@]}" -c "$kit/AdrenoPM4.c" -o "$OUT/pm4.o"
+c++ -std=c++20 "${flags[@]}" -I"$kit" -Idrivers/soc/gpu/Sm8750Gpu/adreno830 \
+    tests/metal/a830_fill_decode.cpp "$OUT/pm4.o" -o "$OUT/decode"
+rustc --edition=2024 --crate-name native_metal_schema --crate-type=rlib "$OUT/native-metal/schema/rust/src/lib.rs" --out-dir "$OUT"
+rustc --edition=2024 --crate-name metal_plan --crate-type=rlib "$OUT/native-metal/rust/metal-plan/src/lib.rs" \
+    -L "$OUT" --extern native_metal_schema --out-dir "$OUT"
+rustc --edition=2024 -L "$OUT" --extern native_metal_schema --extern metal_plan tests/metal/a830_fill.rs -o "$OUT/producer"
+"$OUT/producer"
+'''
+
+[[test]]
 name = "metal-cache-dir"
 paths = ["userland/metal/macOS-DroidVM/", "tests/metal/test_cache_dir.cpp"]
 run = '''

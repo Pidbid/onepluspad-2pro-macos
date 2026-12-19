@@ -1165,6 +1165,10 @@ HEREDOC = re.compile(r'<<-?\s*([\'"]?)(\w+)\1')
 # with a pin is a git object store fetched with that commit; one without is set by a host that has it, and only one
 # marked macos may be missing on the host of a release.
 INPUTS = {
+    'NATIVE_METAL_SOURCE': {'pin': ('pins/native-metal.lock.toml', 'native_metal'),
+                            'about': 'a git store of the pinned NativeMetal planner and schema'},
+    'ELDEN_SOURCE': {'pin': ('pins/native-metal.lock.toml', 'elden'),
+                     'about': 'a git store of the pinned Adreno 830 PM4 emitter'},
     'MESA_SOURCE': {'pin': ('pins/kernel-build.lock.toml', 'mesa'), 'about': 'a git store of the pinned Mesa commit'},
     'METAL2VULKAN_SOURCE': {'pin': ('pins/metal2vulkan.lock.toml', 'source'),
                             'about': 'a git store of the pinned metal2vulkan commit'},
