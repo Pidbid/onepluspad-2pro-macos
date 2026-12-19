@@ -3,6 +3,8 @@
 
 #include "pm4_a830/pm4_a830.hpp"
 
+extern "C" bool nm_a830_single_tile(uint32_t width, uint32_t height, uint16_t format, uint16_t layout);
+
 namespace adreno830 {
 
 struct DrawState {

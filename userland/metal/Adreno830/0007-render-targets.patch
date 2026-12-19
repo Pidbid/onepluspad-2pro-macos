@@ -1,0 +1,106 @@
+SPDX-License-Identifier: MIT
+Use the Gen8 render pass capability contract before freezing the batch.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -35,6 +35,7 @@
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a830/include/pm4_a830/descriptors_a830.h"
++extern "C" bool nm_a830_single_tile(uint32_t width, uint32_t height, uint16_t format, uint16_t layout);
+ 
+ #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+ #define NM_V2_HAS_AIR_COMPILER 1
+@@ -6503,7 +6504,7 @@
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
++    if (sampleCount != 1) return nil;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE) return nil;
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -11231,17 +11232,8 @@
+     }
+ 
+     NmV2RenderPassDesc rp{};
+-    // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+-    // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
+-    // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
+-    // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1.
+-    static BOOL sForceSysmem = NO;
+-    static dispatch_once_t sForceSysmemOnce;
+-    dispatch_once(&sForceSysmemOnce, ^{
+-        const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
+-        sForceSysmem = (env != nullptr && env[0] == '1');
+-    });
+-    rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
++    // Depth and stencil attachments need a system-memory backing on this backend.
++    rp.render_mode = NM_RENDER_MODE_SYSMEM;
+     rp.sample_count = 1;
+     uint32_t passSampleCount = 0;
+     uint32_t resolveMask = 0u;
+@@ -11698,6 +11690,10 @@
+     rp.render_width = derivedWidth;
+     rp.render_height = derivedHeight;
+     rp.sample_count = passSampleCount ? passSampleCount : 1u;
++    if (rp.color_count == 1 && !rp.has_depth_stencil && rp.sample_count == 1 && colorTextures[0] &&
++        nm_a830_single_tile(derivedWidth, derivedHeight, colorTextures[0]->_nmPixelFormat, colorTextures[0]->_layout)) {
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++    }
+ 
+     // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
+     // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
+@@ -16057,7 +16053,7 @@
+ - (BOOL)supportsLargeFramebufferConfigs { return YES; }
+ - (BOOL)isLargeMRTSupported { return YES; }
+ - (BOOL)supportsRenderPassWithoutRenderTarget { return NO; }
+-- (BOOL)supportsLayeredRendering { return YES; }
++- (BOOL)supportsLayeredRendering { return NO; }
+ - (BOOL)supportsFragmentOnlyEncoders { return NO; }
+ - (BOOL)supportsDepthBoundsTesting { return NO; }
+ - (BOOL)supportsSparseTextures { return NO; }
+@@ -16183,7 +16179,7 @@
+ }
+ 
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+-    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
++    return sampleCount == 1;
+ }
+ 
+ - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
+@@ -16453,7 +16449,7 @@
+         return nil;
+     }
+     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) {
++    if (sampleCount != 1) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+         return nil;
+     }
+@@ -16600,9 +16596,8 @@
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+-    // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
++    if (sampleCount != 1) return nil;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt)) return nil;
+     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+@@ -18565,12 +18560,12 @@
+         return nil;
+     }
+     const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+-    if (sampleCount != 1u && sampleCount != 2u && sampleCount != 4u) {
++    if (sampleCount != 1u) {
+         nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported sampleCount=%u vs=%s fs=%s)",
+                         sampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                   @"MSAA rasterSampleCount only supports 1, 2, or 4");
++                                   @"Adreno 830 requires a single-sample pipeline");
+         }
+         return nil;
+     }

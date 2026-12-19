@@ -50,6 +50,7 @@ struct Scene {
             res[i].token.kind = i == 0 ? NM_RES_TEXTURE_2D : i < 3 ? NM_RES_SHADER_BINARY : NM_RES_BUFFER;
             res[i].gpu_addr.va = 0x123400000ull + i * 0x20000;
             res[i].gpu_addr.size_bytes = 0x10000;
+            res[i].visibility.gpu_access_mask = 3;
         }
         res[0].width = res[0].height = 128;
         res[0].stride_bytes = 512;
@@ -105,6 +106,23 @@ int main() {
     assert(stream.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 3) == fui(-64.f));
     assert(stream.regs.at(REG_A6XX_RB_PS_OUTPUT_MASK) == 15);
     printf("Gen8 BGRA8 triangle: %u dwords, %zu distinct registers\n", t.ib.word_count(), stream.regs.size());
+
+    Scene panel;
+    auto &color = panel.pass.colors[0];
+    auto &target = panel.res[0];
+    color.va = target.gpu_addr.va = 0x800000000ull;
+    panel.pass.render_width = color.width = target.width = 3392;
+    panel.pass.render_height = color.height = target.height = 2400;
+    color.stride_bytes = target.stride_bytes = color.width * 4;
+    color.size_bytes = target.gpu_addr.size_bytes = color.array_pitch_bytes = color.stride_bytes * color.height;
+    assert(!nm_a830_single_tile(color.width, color.height, color.pixel_format, color.layout));
+    assert(!nm_a830_single_tile(128, 128, NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4));
+    assert(nm_a830_single_tile(128, 128, NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR));
+    panel.start(); panel.bind(); panel.triangle(); panel.end();
+    assert(Stream(panel.ib).events == std::vector<unsigned>({CP_BLIT, CP_DRAW_INDX_OFFSET}));
+    Scene readOnly;
+    readOnly.res[0].visibility.gpu_access_mask = 1;
+    assert(readOnly.run(1, &readOnly.pass, sizeof readOnly.pass) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
 
     Scene g;
     g.pass.render_mode = NM_RENDER_MODE_GMEM;
