@@ -70,5 +70,6 @@ fn main() {
         validate_command_batch(&bytes, 1).unwrap();
         reject(&bytes, &format!("NmEmitStatus {status})"));
     }
+    fs::write(&batch, valid).unwrap();
     println!("A830 fill: 4 producer-to-decoder cases and 8 rejected inputs passed");
 }

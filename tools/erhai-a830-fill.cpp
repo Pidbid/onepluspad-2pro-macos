@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline inspection of a frozen NativeMetal fill. No GPU mappings or submission.
-#include "pm4_a830/pm4_a830.hpp"
+#include "Adreno830Fill.h"
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -11,8 +10,9 @@ namespace {
 using nm::pm4_a830::A830IbBuilder;
 static_assert(std::endian::native == std::endian::little, "NativeMetal captures and IBs are little-endian");
 constexpr uint32_t maxIbWords = 0xfffff; // NativeAdrenoSubmit.cpp:13-16, IB_SIZE[19:0]
+constexpr uint64_t chunk = 1024; // Elden pm4_a830.cpp:535, emit_fill_buffer_u32 limit
 
-NmEmitStatus encode(const std::vector<uint8_t> &batch, A830IbBuilder &ib)
+NmEmitStatus parse(const std::vector<uint8_t> &batch, Adreno830Fill &fill)
 {
     // command_batch.h:778-922: zero skips the live generation check, not the
     // resource generations, checked VA ranges, relocation offsets or CRC.
@@ -49,40 +49,50 @@ NmEmitStatus encode(const std::vector<uint8_t> &batch, A830IbBuilder &ib)
     if (bytes > dst.gpu_addr.size_bytes - reloc.offset_in_resource)
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
 
-    // Elden pm4_a830.cpp:535 caps one write at 1024 data words. Each packet adds
-    // a header and two address words. Reserve one final CP_WAIT_MEM_WRITES.
-    constexpr uint64_t chunk = 1024;
+    // Each packet adds a header and two address words. Reserve one final CP_WAIT_MEM_WRITES.
     const uint64_t words = bytes / sizeof(uint32_t);
-    if (words + 3 * ((words + chunk - 1) / chunk) + 1 > maxIbWords)
+    const uint64_t length = words + 3 * ((words + chunk - 1) / chunk) + 1;
+    if (length > maxIbWords)
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    for (uint64_t i = 0; i < words; i += chunk) {
-        status = ib.emit_fill_buffer_u32(va + i * sizeof(uint32_t), value, std::min(chunk, words - i));
-        if (status != NM_EMIT_OK)
-            return status;
-    }
-    return ib.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0); // A830SelfTest.cpp:68-76
+    fill = {dst.gpu_addr.va, reloc.offset_in_resource, bytes, uint32_t(value), uint32_t(length)};
+    return NM_EMIT_OK;
 }
 } // namespace
 
-int main(int argc, char **argv)
+bool Adreno830Fill::emit(uint64_t base, A830IbBuilder &ib) const
 {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: erhai-a830-fill batch.bin > fill.ib\n");
-        return 1;
+    const uint64_t words = bytes / sizeof(uint32_t);
+    for (uint64_t i = 0; i < words; i += chunk) {
+        auto status = ib.emit_fill_buffer_u32(base + offset + i * sizeof(uint32_t), value,
+                                              std::min(chunk, words - i));
+        if (status != NM_EMIT_OK) {
+            std::fprintf(stderr, "A830 write failed (NmEmitStatus %d)\n", int(status));
+            return false;
+        }
     }
-    std::ifstream input(argv[1], std::ios::binary | std::ios::ate);
+    auto status = ib.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+    if (status != NM_EMIT_OK || ib.word_count() != ibWords) {
+        std::fprintf(stderr, "A830 IB finalization failed (NmEmitStatus %d, words %u/%u)\n",
+                     int(status), ib.word_count(), ibWords);
+        return false;
+    }
+    return true;
+}
+
+bool Adreno830Fill::read(const char *path)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (size < std::streamoff(sizeof(NmCommandBatchHeader)) || size > NM_COMMAND_BATCH_MAX_BYTES) {
         std::fprintf(stderr, "unreadable batch or invalid NativeMetal file size\n");
-        return 1;
+        return false;
     }
     std::vector<uint8_t> batch(static_cast<size_t>(size));
     if (!input.seekg(0).read(reinterpret_cast<char *>(batch.data()), size)) {
         std::fprintf(stderr, "cannot read complete NativeMetal batch\n");
-        return 1;
+        return false;
     }
-    A830IbBuilder ib(maxIbWords);
-    const auto status = encode(batch, ib);
+    const auto status = parse(batch, *this);
     if (status != NM_EMIT_OK) {
         const char *reason = "invalid NativeMetal batch";
         switch (status) {
@@ -95,12 +105,7 @@ int main(int argc, char **argv)
         default: break;
         }
         std::fprintf(stderr, "%s (NmEmitStatus %d)\n", reason, int(status));
-        return 1;
+        return false;
     }
-    if (std::fwrite(ib.words().data(), sizeof(uint32_t), ib.word_count(), stdout) != ib.word_count() ||
-        std::fflush(stdout) != 0) {
-        std::perror("cannot write A830 IB");
-        return 1;
-    }
-    return 0;
+    return true;
 }

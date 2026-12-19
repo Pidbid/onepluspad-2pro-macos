@@ -1350,7 +1350,8 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "metal-a830-fill"
-paths = ["pins/native-metal.lock.toml", "tools/erhai-build-a830.sh", "tools/erhai-a830-fill.cpp",
+paths = ["pins/native-metal.lock.toml", "tools/erhai-build-a830.sh", "tools/erhai-a830-", "tools/Adreno830",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuInputs.h",
          "tests/metal/a830_fill", "drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4/",
          "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h"]
 needs = ["NATIVE_METAL_SOURCE", "ELDEN_SOURCE"]
@@ -1366,6 +1367,12 @@ rustc --edition=2024 --crate-name metal_plan --crate-type=rlib "$OUT/native-meta
     -L "$OUT" --extern native_metal_schema --out-dir "$OUT"
 rustc --edition=2024 -L "$OUT" --extern native_metal_schema --extern metal_plan tests/metal/a830_fill.rs -o "$OUT/producer"
 "$OUT/producer"
+nm="$OUT/native-metal"
+clang++ -std=c++20 "${flags[@]}" -Itools -I"$nm/schema/include" -I"$nm/cpp/pm4-a830/include" \
+    -I"$nm/cpp/pm4-a740/third_party/mesa-registers/generated" -Idrivers/soc/gpu/Sm8750Gpu/{adreno830,board} \
+    tools/erhai-a830-fill.cpp "$OUT/a830-blit.cpp" tests/metal/a830_fill_map.cpp -o "$OUT/map-test"
+"$OUT/map-test" "$OUT/fill.bin" "$OUT/staged.ib"
+"$OUT/decode" 1025 "$OUT/staged.ib" "$((0x200001000))" "$((0x1234abcd))"
 '''
 
 [[test]]
