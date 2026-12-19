@@ -1,0 +1,182 @@
+SPDX-License-Identifier: MIT
+Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs.
+
+--- a/cpp/pm4-a830/src/pm4_a830.cpp
++++ b/cpp/pm4-a830/src/pm4_a830.cpp
+@@ -197,11 +197,11 @@
+     // Exact Elden turnip-r35b / Mesa A8XX: drop SP_UPDATE_CNTL, emit SP_*_BINDLESS_INVALIDATE(1).
+     NmEmitStatus st = NM_EMIT_OK;
+     if (cs) {
+-        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
++        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+         if (st != NM_EMIT_OK) return st;
+     }
+     if (gfx) {
+-        st = emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(1u));
++        st = emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1u));
+         if (st != NM_EMIT_OK) return st;
+     }
+     return NM_EMIT_OK;
+@@ -394,8 +394,8 @@
+         .threadsize = THREAD64,
+         .earlypreamble = desc.early_preamble,
+         .mergedregs = true));
+-    add32(A6XX_SP_CS_INSTR_SIZE(desc.instrlen_blocks));
+-    add32(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0u));
++    add32(A6XX_SP_CS_INSTR_SIZE(.sp_cs_instr_size = desc.instrlen_blocks));
++    add32(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(.sp_cs_program_counter_offset = 0u));
+     add64(pack_A6XX_SP_CS_BASE({.qword = desc.shader_va}), 0ULL);
+     add32(A6XX_SP_CS_PVT_MEM_PARAM(.memsizeperitem = per_fiber));
+     add64(pack_A6XX_SP_CS_PVT_MEM_BASE({.qword = desc.pvtmem_va}), 0ULL);
+@@ -583,7 +583,7 @@
+              .flags = ubwc,
+              .srgb = srgb))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg64(pack_A6XX_RB_A2D_DEST_BUFFER_BASE({.qword = dst.gpu_va}))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(A6XX_RB_A2D_DEST_BUFFER_PITCH(dst.stride_bytes))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst.stride_bytes))) != NM_EMIT_OK) return st;
+     if (ubwc) {
+         if ((st = emit_reg64(pack_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE({.qword = dst.flag_va}))) != NM_EMIT_OK) return st;
+         if ((st = emit_reg32(A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(
+@@ -652,7 +652,7 @@
+              .flags = d_ubwc,
+              .srgb = d_srgb))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg64(pack_A6XX_RB_A2D_DEST_BUFFER_BASE({.qword = dst.gpu_va}))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(A6XX_RB_A2D_DEST_BUFFER_PITCH(dst.stride_bytes))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst.stride_bytes))) != NM_EMIT_OK) return st;
+     if (d_ubwc) {
+         if ((st = emit_reg64(pack_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE({.qword = dst.flag_va}))) != NM_EMIT_OK) return st;
+         if ((st = emit_reg32(A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(
+@@ -677,17 +677,17 @@
+     if ((st = emit_reg32(TPL1_A2D_SRC_TEXTURE_PITCH(A8XX, .pitch = src.stride_bytes))) != NM_EMIT_OK) return st;
+     if (s_ubwc) {
+         if ((st = emit_reg64(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A8XX>({.qword = src.flag_va}))) != NM_EMIT_OK) return st;
+-        if ((st = emit_reg32(TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(A8XX, src.flag_pitch))) != NM_EMIT_OK) return st;
++        if ((st = emit_reg32(TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(A8XX, .tpl1_a2d_src_texture_flag_pitch = src.flag_pitch))) != NM_EMIT_OK) return st;
+     }
+ 
+     if ((st = emit_reg32(GRAS_A2D_SCISSOR_TL(A8XX, .x = 0u, .y = 0u))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(GRAS_A2D_SCISSOR_BR(A8XX, .x = dst.width - 1u, .y = dst.height - 1u))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(GRAS_A2D_DEST_TL(A8XX, .x = 0u, .y = 0u))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(GRAS_A2D_DEST_BR(A8XX, .x = dst.width - 1u, .y = dst.height - 1u))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(GRAS_A2D_SRC_XMIN(A8XX, 0))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(GRAS_A2D_SRC_XMAX(A8XX, static_cast<int32_t>(src.width - 1u)))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(GRAS_A2D_SRC_YMIN(A8XX, 0))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(GRAS_A2D_SRC_YMAX(A8XX, static_cast<int32_t>(src.height - 1u)))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(GRAS_A2D_SRC_XMIN(A8XX, .gras_a2d_src_xmin = 0))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(GRAS_A2D_SRC_XMAX(A8XX, .gras_a2d_src_xmax = static_cast<int32_t>(src.width - 1u)))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(GRAS_A2D_SRC_YMIN(A8XX, .gras_a2d_src_ymin = 0))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(GRAS_A2D_SRC_YMAX(A8XX, .gras_a2d_src_ymax = static_cast<int32_t>(src.height - 1u)))) != NM_EMIT_OK) return st;
+ 
+     const uint32_t blit_op = CP_BLIT_0_OP(BLIT_OP_SCALE);
+     return emit_pkt7(CP_BLIT, &blit_op, 1u);
+@@ -709,15 +709,15 @@
+     auto add = [&](struct fd_reg_pair r) {
+         vpc_crb.emplace_back(r.reg, static_cast<uint32_t>(r.value & 0xFFFFFFFFULL));
+     };
+-    add(VPC_ATTR_BUF_GMEM_SIZE(A8XX, cfg.vpc_attr_buf_size));
+-    add(VPC_ATTR_BUF_GMEM_BASE(A8XX, cfg.vpc_attr_buf_offset));
+-    add(PC_ATTR_BUF_GMEM_SIZE(A8XX, cfg.vpc_attr_buf_size));
+-    add(VPC_POS_BUF_GMEM_SIZE(A8XX, cfg.vpc_pos_buf_size));
+-    add(VPC_POS_BUF_GMEM_BASE(A8XX, cfg.vpc_pos_buf_offset));
+-    add(PC_POS_BUF_GMEM_SIZE(A8XX, cfg.vpc_pos_buf_size));
+-    add(VPC_BV_POS_BUF_GMEM_BASE(A8XX, cfg.vpc_bv_pos_buf_offset));
+-    add(VPC_BV_POS_BUF_GMEM_SIZE(A8XX, cfg.vpc_bv_pos_buf_size));
+-    add(PC_BV_POS_BUF_GMEM_SIZE(A8XX, cfg.vpc_bv_pos_buf_size));
++    add(VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = cfg.vpc_attr_buf_size));
++    add(VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = cfg.vpc_attr_buf_offset));
++    add(PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = cfg.vpc_attr_buf_size));
++    add(VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = cfg.vpc_pos_buf_size));
++    add(VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = cfg.vpc_pos_buf_offset));
++    add(PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = cfg.vpc_pos_buf_size));
++    add(VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = cfg.vpc_bv_pos_buf_offset));
++    add(VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = cfg.vpc_bv_pos_buf_size));
++    add(PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = cfg.vpc_bv_pos_buf_size));
+     return emit_context_reg_bunch(vpc_crb);
+ }
+ 
+@@ -805,7 +805,7 @@
+                  .color_tile_mode = tile,
+                  .color_swap = eff_swap,
+                  .losslesscompen = ubwc))) != NM_EMIT_OK) return st;
+-        if ((st = emit_reg32(A6XX_RB_MRT_PITCH(static_cast<int>(i), rts[i].stride_bytes))) != NM_EMIT_OK) return st;
++        if ((st = emit_reg32(A6XX_RB_MRT_PITCH(static_cast<int>(i), .rb_mrt_pitch = rts[i].stride_bytes))) != NM_EMIT_OK) return st;
+         if ((st = emit_reg64(pack_A6XX_RB_MRT_BASE(static_cast<int>(i), {.qword = rts[i].gpu_va}))) != NM_EMIT_OK) return st;
+         if (ubwc) {
+             if ((st = emit_reg64(pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(static_cast<int>(i), {.qword = rts[i].flag_va}))) != NM_EMIT_OK) return st;
+@@ -864,7 +864,7 @@
+     if ((st = emit_reg32(RB_RESOLVE_GMEM_PARTITION(A8XX, .dword = 0u))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(RB_RESOLVE_GMEM_BUFFER_CNTL(A8XX, .full_in_gmem = false))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = map_samples(rt0.sample_count)))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(rt0.gmem_offset))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(.dword = rt0.gmem_offset))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(A6XX_RB_RESOLVE_CNTL_1(.x = 0u, .y = 0u))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(A6XX_RB_RESOLVE_CNTL_2(.x = tile_x2, .y = tile_y2))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg32(RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM))) != NM_EMIT_OK) return st;
+@@ -884,7 +884,7 @@
+              .color_format = hw_fmt,
+              .color_tile_mode = TILE6_2,
+              .color_swap = WZYX))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(A6XX_RB_MRT_BASE_GMEM(0, rt0.gmem_offset))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(A6XX_RB_MRT_BASE_GMEM(0, .dword = rt0.gmem_offset))) != NM_EMIT_OK) return st;
+ 
+     // 5. Store tile from GMEM -> sysmem (BLIT_EVENT_STORE + RM6_BIN_RESOLVE + RM6_BIN_RENDER_END)
+     if ((st = emit_set_marker(RM6_BIN_RESOLVE, true)) != NM_EMIT_OK) return st;
+@@ -895,7 +895,7 @@
+              .color_swap = eff_swap,
+              .color_format = hw_fmt))) != NM_EMIT_OK) return st;
+     if ((st = emit_reg64(pack_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE({.qword = rt0.gpu_va}))) != NM_EMIT_OK) return st;
+-    if ((st = emit_reg32(A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(rt0.stride_bytes))) != NM_EMIT_OK) return st;
++    if ((st = emit_reg32(A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(.rb_resolve_system_buffer_pitch = rt0.stride_bytes))) != NM_EMIT_OK) return st;
+     if (ubwc) {
+         if ((st = emit_reg64(pack_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE({.qword = rt0.flag_va}))) != NM_EMIT_OK) return st;
+         if ((st = emit_reg32(A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH(
+@@ -943,8 +943,8 @@
+         .fullregfootprint = desc.vs_full_regs,
+         .branchstack = desc.vs_branchstack,
+         .mergedregs = true));
+-    add32(A6XX_SP_VS_INSTR_SIZE(desc.vs_instrlen));
+-    add32(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0u));
++    add32(A6XX_SP_VS_INSTR_SIZE(.sp_vs_instr_size = desc.vs_instrlen));
++    add32(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(.sp_vs_program_counter_offset = 0u));
+     add64(pack_A6XX_SP_VS_BASE({.qword = desc.vs_va}));
+ 
+     // Mandatory A8XX erratum (`turnip-r35b`): explicitly zero disabled HS/DS/GS stage bases!
+@@ -972,8 +972,8 @@
+             .mergedregs = true));
+         // Mandatory A8XX RB_PS_CNTL mirroring pixlodenable/lodpixmask
+         add32(RB_PS_CNTL(A8XX, .pixlodenable = desc.ps_need_pixlod, .lodpixmask = desc.ps_need_full_quad));
+-        add32(A6XX_SP_PS_INSTR_SIZE(desc.ps_instrlen));
+-        add32(A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(0u));
++        add32(A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = desc.ps_instrlen));
++        add32(A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(.sp_ps_program_counter_offset = 0u));
+         add64(pack_A6XX_SP_PS_BASE({.qword = desc.ps_va}));
+     } else {
+         add32(A6XX_SP_PS_CONFIG(.enabled = false));
+@@ -1074,17 +1074,17 @@
+     auto add = [&](struct fd_reg_pair r) {
+         crb.emplace_back(r.reg, static_cast<uint32_t>(r.value & 0xFFFFFFFFULL));
+     };
+-    add(GRAS_CL_VIEWPORT_XOFFSET(A8XX, idx, x + w * 0.5f));
+-    add(GRAS_CL_VIEWPORT_XSCALE(A8XX, idx, w * 0.5f));
+-    add(GRAS_CL_VIEWPORT_YOFFSET(A8XX, idx, y + h * 0.5f));
+-    add(GRAS_CL_VIEWPORT_YSCALE(A8XX, idx, -h * 0.5f));
+-    add(GRAS_CL_VIEWPORT_ZOFFSET(A8XX, idx, zmin));
+-    add(GRAS_CL_VIEWPORT_ZSCALE(A8XX, idx, zmax - zmin));
+-    add(GRAS_CL_VIEWPORT_ZCLAMP_MIN(A8XX, idx, std::min(zmin, zmax)));
+-    add(GRAS_CL_VIEWPORT_ZCLAMP_MAX(A8XX, idx, std::max(zmin, zmax)));
++    add(GRAS_CL_VIEWPORT_XOFFSET(A8XX, idx, .gras_cl_viewport_xoffset = x + w * 0.5f));
++    add(GRAS_CL_VIEWPORT_XSCALE(A8XX, idx, .gras_cl_viewport_xscale = w * 0.5f));
++    add(GRAS_CL_VIEWPORT_YOFFSET(A8XX, idx, .gras_cl_viewport_yoffset = y + h * 0.5f));
++    add(GRAS_CL_VIEWPORT_YSCALE(A8XX, idx, .gras_cl_viewport_yscale = -h * 0.5f));
++    add(GRAS_CL_VIEWPORT_ZOFFSET(A8XX, idx, .gras_cl_viewport_zoffset = zmin));
++    add(GRAS_CL_VIEWPORT_ZSCALE(A8XX, idx, .gras_cl_viewport_zscale = zmax - zmin));
++    add(GRAS_CL_VIEWPORT_ZCLAMP_MIN(A8XX, idx, .gras_cl_viewport_zclamp_min = std::min(zmin, zmax)));
++    add(GRAS_CL_VIEWPORT_ZCLAMP_MAX(A8XX, idx, .gras_cl_viewport_zclamp_max = std::max(zmin, zmax)));
+     // A8XX per-viewport RB_VIEWPORT_ZCLAMP_{MIN,MAX}[0..15]
+-    add(RB_VIEWPORT_ZCLAMP_MIN_REG(A8XX, idx, std::min(zmin, zmax)));
+-    add(RB_VIEWPORT_ZCLAMP_MAX_REG(A8XX, idx, std::max(zmin, zmax)));
++    add(RB_VIEWPORT_ZCLAMP_MIN_REG(A8XX, idx, .rb_viewport_zclamp_min_reg = std::min(zmin, zmax)));
++    add(RB_VIEWPORT_ZCLAMP_MAX_REG(A8XX, idx, .rb_viewport_zclamp_max_reg = std::max(zmin, zmax)));
+     add(GRAS_SC_SCREEN_SCISSOR_TL(A8XX, idx, .x = sc_x, .y = sc_y));
+     add(GRAS_SC_SCREEN_SCISSOR_BR(A8XX, idx, .x = sc_x + sc_w - 1u, .y = sc_y + sc_h - 1u));
+     return emit_context_reg_bunch(crb);

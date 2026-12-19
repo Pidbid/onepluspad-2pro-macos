@@ -1,0 +1,1255 @@
+SPDX-License-Identifier: MIT
+Based on UniXNU/NativeMetal ed1ac63 and Thxsry/unixnu-elden dc8756a.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // NativeAdrenoMetalV2 — arm64e Objective-C++ Metal plugin for Adreno 830.
+ // Phase 2 Compute + Blit + IOSurface + macOS 27.3 Private SPIs backed by Rust `native-metal-v2-ffi`
+-// and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
++// and C++ pm4-a830 descriptors. No Vulkan / Turnip runtime linkage.
+ 
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+@@ -34,8 +34,7 @@
+ #include "NativeMetalV2FFI.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+-#include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+-#include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
++#include "../../cpp/pm4-a830/include/pm4_a830/descriptors_a830.h"
+ 
+ #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+ #define NM_V2_HAS_AIR_COMPILER 1
+@@ -371,76 +370,77 @@
+ static inline uint32_t nm_v2_map_tex_type(MTLTextureType tt) {
+     switch (tt) {
+         case MTLTextureType1D:
+-        case MTLTextureType1DArray:         return NM_A740_TEX_1D;
++        case MTLTextureType1DArray:         return NM_A830_TEX_1D;
+         case MTLTextureType2DArray:
+-        case MTLTextureType2DMultisampleArray: return NM_A740_TEX_2D_ARRAY;
+-        case MTLTextureType2DMultisample:   return NM_A740_TEX_2D_MS;
++        case MTLTextureType2DMultisampleArray: return NM_A830_TEX_2D_ARRAY;
++        case MTLTextureType2DMultisample:   return NM_A830_TEX_2D_MS;
+         case MTLTextureTypeCube:
+-        case MTLTextureTypeCubeArray:       return NM_A740_TEX_CUBE;
+-        case MTLTextureType3D:              return NM_A740_TEX_3D;
+-        case MTLTextureTypeTextureBuffer:   return NM_A740_TEX_BUFFER;
+-        default:                            return NM_A740_TEX_2D;
++        case MTLTextureTypeCubeArray:       return NM_A830_TEX_CUBE;
++        case MTLTextureType3D:              return NM_A830_TEX_3D;
++        case MTLTextureTypeTextureBuffer:   return NM_A830_TEX_BUFFER;
++        case MTLTextureType2D:              return NM_A830_TEX_2D;
++        default:                            return UINT32_MAX;
+     }
+ }
+ 
+ static inline uint32_t nm_v2_map_sampler_addr(MTLSamplerAddressMode m) {
+     switch (m) {
+-        case MTLSamplerAddressModeRepeat:            return NM_A740_ADDR_REPEAT;
+-        case MTLSamplerAddressModeMirrorRepeat:      return NM_A740_ADDR_MIRROR_REPEAT;
++        case MTLSamplerAddressModeRepeat:            return NM_A830_ADDR_REPEAT;
++        case MTLSamplerAddressModeMirrorRepeat:      return NM_A830_ADDR_MIRROR_REPEAT;
+         case MTLSamplerAddressModeClampToBorderColor:
+-        case MTLSamplerAddressModeClampToZero:       return NM_A740_ADDR_CLAMP_TO_BORDER;
+-        case MTLSamplerAddressModeMirrorClampToEdge: return NM_A740_ADDR_MIRROR_CLAMP;
+-        default:                                     return NM_A740_ADDR_CLAMP_TO_EDGE;
++        case MTLSamplerAddressModeClampToZero:       return NM_A830_ADDR_CLAMP_TO_BORDER;
++        case MTLSamplerAddressModeMirrorClampToEdge: return NM_A830_ADDR_MIRROR_CLAMP;
++        default:                                     return NM_A830_ADDR_CLAMP_TO_EDGE;
+     }
+ }
+ 
+ static inline uint32_t nm_v2_map_sampler_border(MTLSamplerBorderColor bc) {
+     switch (bc) {
+-        case MTLSamplerBorderColorOpaqueBlack: return NM_A740_BORDER_OPAQUE_BLACK;
+-        case MTLSamplerBorderColorOpaqueWhite: return NM_A740_BORDER_OPAQUE_WHITE;
+-        default:                               return NM_A740_BORDER_TRANSPARENT_BLACK;
++        case MTLSamplerBorderColorOpaqueBlack: return NM_A830_BORDER_OPAQUE_BLACK;
++        case MTLSamplerBorderColorOpaqueWhite: return NM_A830_BORDER_OPAQUE_WHITE;
++        default:                               return NM_A830_BORDER_TRANSPARENT_BLACK;
+     }
+ }
+ 
+ static inline uint8_t nm_v2_map_tex_swizzle(MTLTextureSwizzle sw, uint8_t defaultSwiz) {
+     switch (sw) {
+-        case MTLTextureSwizzleZero:  return NM_A740_SWIZ_ZERO;
+-        case MTLTextureSwizzleOne:   return NM_A740_SWIZ_ONE;
+-        case MTLTextureSwizzleRed:   return NM_A740_SWIZ_RED;
+-        case MTLTextureSwizzleGreen: return NM_A740_SWIZ_GREEN;
+-        case MTLTextureSwizzleBlue:  return NM_A740_SWIZ_BLUE;
+-        case MTLTextureSwizzleAlpha: return NM_A740_SWIZ_ALPHA;
++        case MTLTextureSwizzleZero:  return NM_A830_SWIZ_ZERO;
++        case MTLTextureSwizzleOne:   return NM_A830_SWIZ_ONE;
++        case MTLTextureSwizzleRed:   return NM_A830_SWIZ_RED;
++        case MTLTextureSwizzleGreen: return NM_A830_SWIZ_GREEN;
++        case MTLTextureSwizzleBlue:  return NM_A830_SWIZ_BLUE;
++        case MTLTextureSwizzleAlpha: return NM_A830_SWIZ_ALPHA;
+         default:                     return defaultSwiz;
+     }
+ }
+ 
+ static inline MTLTextureSwizzle nm_v2_unmap_tex_swizzle(uint8_t sw, MTLTextureSwizzle defaultSwiz) {
+     switch (sw) {
+-        case NM_A740_SWIZ_ZERO:  return MTLTextureSwizzleZero;
+-        case NM_A740_SWIZ_ONE:   return MTLTextureSwizzleOne;
+-        case NM_A740_SWIZ_RED:   return MTLTextureSwizzleRed;
+-        case NM_A740_SWIZ_GREEN: return MTLTextureSwizzleGreen;
+-        case NM_A740_SWIZ_BLUE:  return MTLTextureSwizzleBlue;
+-        case NM_A740_SWIZ_ALPHA: return MTLTextureSwizzleAlpha;
++        case NM_A830_SWIZ_ZERO:  return MTLTextureSwizzleZero;
++        case NM_A830_SWIZ_ONE:   return MTLTextureSwizzleOne;
++        case NM_A830_SWIZ_RED:   return MTLTextureSwizzleRed;
++        case NM_A830_SWIZ_GREEN: return MTLTextureSwizzleGreen;
++        case NM_A830_SWIZ_BLUE:  return MTLTextureSwizzleBlue;
++        case NM_A830_SWIZ_ALPHA: return MTLTextureSwizzleAlpha;
+         default:                 return defaultSwiz;
+     }
+ }
+ 
+ static inline uint8_t nm_v2_compose_tex_swizzle(uint8_t childSwiz, const uint8_t parentSwiz[4]) {
+     switch (childSwiz) {
+-        case NM_A740_SWIZ_RED:   return parentSwiz[0];
+-        case NM_A740_SWIZ_GREEN: return parentSwiz[1];
+-        case NM_A740_SWIZ_BLUE:  return parentSwiz[2];
+-        case NM_A740_SWIZ_ALPHA: return parentSwiz[3];
++        case NM_A830_SWIZ_RED:   return parentSwiz[0];
++        case NM_A830_SWIZ_GREEN: return parentSwiz[1];
++        case NM_A830_SWIZ_BLUE:  return parentSwiz[2];
++        case NM_A830_SWIZ_ALPHA: return parentSwiz[3];
+         default:                 return childSwiz;
+     }
+ }
+ 
+ static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch, uint8_t out[4]) {
+-    out[0] = nm_v2_map_tex_swizzle(ch.red, NM_A740_SWIZ_RED);
+-    out[1] = nm_v2_map_tex_swizzle(ch.green, NM_A740_SWIZ_GREEN);
+-    out[2] = nm_v2_map_tex_swizzle(ch.blue, NM_A740_SWIZ_BLUE);
+-    out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
++    out[0] = nm_v2_map_tex_swizzle(ch.red, NM_A830_SWIZ_RED);
++    out[1] = nm_v2_map_tex_swizzle(ch.green, NM_A830_SWIZ_GREEN);
++    out[2] = nm_v2_map_tex_swizzle(ch.blue, NM_A830_SWIZ_BLUE);
++    out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A830_SWIZ_ALPHA);
+ }
+ 
+ static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
+@@ -514,9 +514,9 @@
+     return buf;
+ }
+ 
+-// Mesa tu_shader.cc:2867-2898 / freedreno_devices.py:1078-1087 exact Adreno 740 (0x43050a01)
+-// PVT_MEM sizing: 6 SP cores (num_ccu=6), 4096 fibers/SP (128 * 2 * 16).
+-static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
++// Mesa 85fda3b36405 tu_shader.cc:2875-2882, freedreno_devices.py:1353-1368,
++// freedreno_dev_info.py:155: one SP per CCU, 128 * 2 * 16 fibers/SP.
++static inline BOOL nm_v2_compute_a830_pvtmem_layout(uint32_t rawBytes, BOOL perWave,
+                                                     uint32_t *outPerItem,
+                                                     uint32_t *outPerSp,
+                                                     uint64_t *outTotalBo) {
+@@ -526,7 +526,7 @@
+         if (outTotalBo) *outTotalBo = 0ULL;
+         return YES;
+     }
+-    uint32_t aligned = (rawBytes + 511u) & ~511u;
++    const uint64_t aligned = (uint64_t(rawBytes) + 511u) & ~511ULL;
+     // Round up to power-of-two per Mesa `util_next_power_of_two(ALIGN(sz, 512))`.
+     uint32_t perItem = 512u;
+     while (perItem < aligned && perItem < (0xFFu << 9u)) {
+@@ -535,13 +535,14 @@
+     if (perItem < aligned || (perItem & 0x1FFu) != 0u || (perItem >> 9u) > 0xFFu) {
+         return NO;
+     }
+-    const uint64_t perSp64 = (((uint64_t)perItem * 4096ULL) + 4095ULL) & ~4095ULL;
++    // A8xx QCTDD10982019: per-wave private addresses assume wave128 (pm4_a830.cpp:361-364).
++    const uint64_t perSp64 = uint64_t(perItem) * 4096u * (perWave ? 2u : 1u);
+     if (perSp64 == 0ULL || perSp64 > UINT32_MAX ||
+         (perSp64 >> 12u) > 0x3FFFFULL || (perSp64 >> 11u) > 0x7FFFFULL) {
+         return NO;
+     }
+     const uint32_t perSp = (uint32_t)perSp64;
+-    const uint64_t totalBo = 6ULL * (uint64_t)perSp; // A740 num_sp_cores = 6
++    const uint64_t totalBo = uint64_t(NM_ADRENO830_NUM_CCU) * perSp;
+     if (outPerItem) *outPerItem = perItem;
+     if (outPerSp) *outPerSp = perSp;
+     if (outTotalBo) *outTotalBo = totalBo;
+@@ -3969,7 +3970,7 @@
+     pid_t _responsiblePid;
+ }
+ @property(copy, nullable) NSString *label;
+-- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
++- (BOOL)_packA830Descriptor:(uint32_t[16])outDwords;
+ @end
+ 
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+@@ -3997,7 +3998,7 @@
+ 
+ struct NMV2InlineSamplerSlot {
+     uint32_t slot;          // 176..191
+-    uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
++    uint32_t dwords[16];    // Pre-packed Gen8 64B sampler descriptor
+ };
+ 
+ struct NMV2FlatStitchArg {
+@@ -4046,7 +4047,7 @@
+     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+     BOOL _hasFunctionConstantMetadata;
+-    NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
++    NSData *_ir3Bytecode;  // Must be non-empty compiled IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+     int32_t _constsUboIdx;
+@@ -4170,7 +4171,6 @@
+     uint32_t _halfRegs;
+     uint32_t _branchstack;
+     uint32_t _sharedSizeBytes;
+-    uint32_t _threadsizeMode;
+     uint32_t _reflectFlags;
+     uint32_t _localIdRegid;
+     uint32_t _wgidConstid;
+@@ -4268,7 +4268,7 @@
+ @interface NMV2SamplerState : NMV2Object <MTLSamplerState> {
+ @public
+     __weak id<MTLDevice> _device;
+-    uint32_t _a740Descriptor[16];
++    uint32_t _a830Descriptor[16];
+     NSString *_label;
+ }
+ @property(readonly, nullable) NSString *label;
+@@ -5245,7 +5245,7 @@
+         return nil;
+     }
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return nil;
++    if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt)) return nil;
+     const NSUInteger bpr = bytesPerRow
+         ? bytesPerRow
+         : (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, (uint32_t)desc.width);
+@@ -5382,10 +5382,10 @@
+ - (instancetype)init {
+     self = [super init];
+     if (!self) return nil;
+-    _swizzle[0] = NM_A740_SWIZ_RED;
+-    _swizzle[1] = NM_A740_SWIZ_GREEN;
+-    _swizzle[2] = NM_A740_SWIZ_BLUE;
+-    _swizzle[3] = NM_A740_SWIZ_ALPHA;
++    _swizzle[0] = NM_A830_SWIZ_RED;
++    _swizzle[1] = NM_A830_SWIZ_GREEN;
++    _swizzle[2] = NM_A830_SWIZ_BLUE;
++    _swizzle[3] = NM_A830_SWIZ_ALPHA;
+     return self;
+ }
+ - (id<MTLDevice>)device { return _device; }
+@@ -6033,6 +6033,15 @@
+                         (unsigned long)_desc.pixelFormat);
+         return nil;
+     }
++    // Different format interpretations may require different macrotile or flag geometry.
++    if (_layout != NM_LAYOUT_LINEAR && viewFmt != parentFmt &&
++        !((parentFmt == NM_FMT_BGRA8_UNORM || parentFmt == NM_FMT_BGRA8_UNORM_SRGB) &&
++          (viewFmt == NM_FMT_BGRA8_UNORM || viewFmt == NM_FMT_BGRA8_UNORM_SRGB)) &&
++        !((parentFmt == NM_FMT_RGBA8_UNORM || parentFmt == NM_FMT_RGBA8_UNORM_SRGB) &&
++          (viewFmt == NM_FMT_RGBA8_UNORM || viewFmt == NM_FMT_RGBA8_UNORM_SRGB))) {
++        return nil;
++    }
++    if (_layout == NM_LAYOUT_LINEAR && nm_v2_is_depth_stencil_format(viewFmt)) return nil;
+     if (nm_v2_bytes_per_pixel(viewFmt) != nm_v2_bytes_per_pixel(parentFmt)) {
+         nm_v2_diag_logf("newTextureViewWithPixelFormat:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
+@@ -6261,9 +6270,9 @@
+                                         slices:slcRange
+                                        swizzle:swiz];
+ }
+-- (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
++- (BOOL)_packA830Descriptor:(uint32_t[16])outDwords {
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+-    NmA740TextureDescParams p{};
++    NmA830TextureDescParams p{};
+     p.gpu_va = _res.gpu_va;
+     p.plane1_gpu_va = _plane1Res.gpu_va;
+     p.width = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
+@@ -6280,12 +6289,12 @@
+     p.layout = _layout;
+     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
+     const BOOL needsExplicitArrayPitch =
+-        (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
+-        (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
++        (p.depth_or_layers > 1u) || (p.tex_type == NM_A830_TEX_3D) ||
++        (p.tex_type == NM_A830_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
+     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
+     p.chroma_midpoint_x = 1;
+     p.chroma_midpoint_y = 1;
+-    return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, outDwords) == NM_EMIT_OK;
++    return nm_a830_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, outDwords) == NM_EMIT_OK;
+ }
+ - (void)dealloc {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+@@ -6509,8 +6518,8 @@
+ 
+     if (isDepthStencil) {
+         if (mips > 1 || is3D) return nil;
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++        NmA830Tiled63Layout tiled{};
++        if (nm_a830_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+             return nil;
+         }
+@@ -6882,7 +6891,7 @@
+     if ((va & 15ULL) == 0ULL) {
+         *outBoundRes = buf->_res;
+         if (outBoundOffset) *outBoundOffset = offset;
+-        return nm_a740_pack_ubo_descriptor(va, sz, outSlotDwords);
++        return nm_a830_pack_ubo_descriptor(va, sz, outSlotDwords);
+     }
+     if (!cmdBuf || !buf->_res.cpu_ptr || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+@@ -7037,7 +7046,7 @@
+             cmdBuf->_hasGpuCommands = YES;
+             *outBoundRes = gpuStage->_res;
+             if (outBoundOffset) *outBoundOffset = 0ULL;
+-            return nm_a740_pack_ubo_descriptor(gpuStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
++            return nm_a830_pack_ubo_descriptor(gpuStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
+         }
+         // Path 2 (#510 P1 #4/#5/#8): Inside a render pass (or sub-dword alignment) when `buf` was NOT
+         // written in the CURRENT unsealed batch -> allocate a standalone staging BO and defer the CPU
+@@ -7068,7 +7077,7 @@
+             }
+             *outBoundRes = deferredStage->_res;
+             if (outBoundOffset) *outBoundOffset = 0ULL;
+-            return nm_a740_pack_ubo_descriptor(deferredStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
++            return nm_a830_pack_ubo_descriptor(deferredStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
+         }
+         // Inside an open render pass where `buf` was written in THIS SAME batch, we cannot safely
+         // CPU-read bytes not yet executed by GPU.
+@@ -7098,7 +7107,7 @@
+     }
+     *outBoundRes = staged->_res;
+     if (outBoundOffset) *outBoundOffset = stageOff;
+-    return nm_a740_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords);
++    return nm_a830_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords);
+ }
+ 
+ // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
+@@ -7152,10 +7161,10 @@
+ #if NM_V2_HAS_AIR_COMPILER
+ static uint32_t nm_v2_map_air_inline_addr(uint32_t a) {
+     switch (a) {
+-        case 0:  return NM_A740_ADDR_CLAMP_TO_BORDER;
+-        case 2:  return NM_A740_ADDR_REPEAT;
+-        case 3:  return NM_A740_ADDR_MIRROR_REPEAT;
+-        default: return NM_A740_ADDR_CLAMP_TO_EDGE;
++        case 0:  return NM_A830_ADDR_CLAMP_TO_BORDER;
++        case 2:  return NM_A830_ADDR_REPEAT;
++        case 3:  return NM_A830_ADDR_MIRROR_REPEAT;
++        default: return NM_A830_ADDR_CLAMP_TO_EDGE;
+     }
+ }
+ 
+@@ -7715,6 +7724,12 @@
+             if (outDeferred) *outDeferred = YES;
+             return YES;
+         }
++        if (ast == NM_AIR_OK && (compiled.reflection.chip_id != st->_devInfo.chip_id ||
++                                 (compiled.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE))) {
++            nm_air_shader_free(&compiled);
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"IR3 target incompatible with Adreno 830");
++            return NO;
++        }
+         if (ast != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0) {
+             NSString *detail = compiled.error_detail_utf8
+                 ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
+@@ -7753,7 +7768,6 @@
+         fn->_constantDataSize = r.constant_data_size;
+         fn->_shaderFlags = 0;
+         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
+-        if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -7828,7 +7842,7 @@
+             if (b.desc_set == 1u) {
+                 fn->_usesDescSet1 = YES;
+             }
+-            if (b.desc_slot >= NM_A740_SLOT_ARGBUF_BASE) {
++            if (b.desc_slot >= NM_A830_SLOT_ARGBUF_BASE) {
+                 fn->_usesArgbufSlots = YES;
+             }
+             if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < kNMV2MaxComputeBufferSlots) {
+@@ -7874,13 +7888,13 @@
+         fn->_inlineSamplerCount = 0;
+         for (uint32_t i = 0; i < r.inline_sampler_count && fn->_inlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
+             const NmAirInlineSamplerInfo &is = r.inline_samplers[i];
+-            if (is.desc_slot < NM_A740_SLOT_INLINE_SAMP_BASE ||
+-                is.desc_slot >= NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
++            if (is.desc_slot < NM_A830_SLOT_INLINE_SAMP_BASE ||
++                is.desc_slot >= NM_A830_SLOT_INLINE_SAMP_BASE + NM_A830_SLOT_INLINE_SAMP_MAX) {
+                 continue;
+             }
+-            NmA740SamplerDescParams sp{};
+-            sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+-            sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++            NmA830SamplerDescParams sp{};
++            sp.min_filter = is.min_filter ? NM_A830_FILTER_LINEAR : NM_A830_FILTER_NEAREST;
++            sp.mag_filter = is.mag_filter ? NM_A830_FILTER_LINEAR : NM_A830_FILTER_NEAREST;
+             sp.mip_filter = is.mip_filter;
+             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
+             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
+@@ -7893,7 +7907,7 @@
+             sp.lod_max_clamp = is.lod_max;
+             NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
+             outSlot.slot = is.desc_slot;
+-            if (nm_a740_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
++            if (nm_a830_pack_sampler_descriptor(&sp, outSlot.dwords) == NM_EMIT_OK) {
+                 fn->_inlineSamplerCount += 1;
+             }
+         }
+@@ -8307,7 +8321,7 @@
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+-- (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
++- (NSUInteger)threadExecutionWidth { return 64; }
+ - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+ - (BOOL)supportIndirectCommandBuffers { return NO; }
+ - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
+@@ -13479,7 +13493,7 @@
+         _pipeline->_branchstack,
+         _pipeline->_instrlenBlocks,
+         (uint32_t)totalShared,
+-        _pipeline->_threadsizeMode,
++        0u, // Gen8 dual-wave dispatch uses THREAD64 (pm4_a830.cpp:389).
+         _pipeline->_reflectFlags,
+         _pipeline->_localIdRegid,
+         _pipeline->_wgidConstid,
+@@ -13931,10 +13945,10 @@
+         }
+         [_cmdBuf->_retainedObjects addObject:indirectBuf];
+     }
+-    // Pack a fresh A740 bindless descriptor table for desc_set=0 matching @air-compiler (#192/#206).
++    // Pack the Gen8 bindless descriptor table for desc_set=0.
+     const size_t csPoolBytes = _pipeline->_usesArgbufSlots
+-        ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+-        : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
++        ? (size_t)NM_A830_BINDLESS_ARGBUF_TABLE_BYTES
++        : (size_t)NM_A830_BINDLESS_TABLE_BYTES;
+     uint64_t descPoolOff = 0ULL;
+     NMV2TransientBO *descPool = [_cmdBuf _allocDescArenaSliceBytes:csPoolBytes outOffset:&descPoolOff];
+     if (!descPool || !descPool->_res.cpu_ptr) {
+@@ -13945,7 +13959,7 @@
+     }
+     uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+     auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+-        return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
++        return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A830_BINDLESS_DESC_BYTES);
+     };
+ 
+     uint64_t ids[kNMV2MaxComputeBufferSlots];
+@@ -13990,8 +14004,8 @@
+             if (va != 0 && sz > 0) {
+                 const NmEmitStatus pst = isUbo
+                     ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[slot], sz,
+-                                              slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
+-                    : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                                              slotPtr(NM_A830_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
++                    : nm_a830_pack_buffer_descriptor(va, sz, slotPtr(NM_A830_SLOT_BUFFER_BASE + slot));
+                 if (pst != NM_EMIT_OK) {
+                     @synchronized(_cmdBuf) {
+                         _cmdBuf->_error = nm_make_error(
+@@ -14056,10 +14070,10 @@
+             const uint64_t tbVa = boundTbRes.gpu_va + tbOff;
+             if (boundTbRes.gpu_va != 0 && sz > 0) {
+                 const NmEmitStatus pst = isUbo
+-                    ? nm_a740_pack_ubo_descriptor(tbVa, sz,
+-                                                  slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+-                    : nm_a740_pack_buffer_descriptor(tbVa, sz,
+-                                                     slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                    ? nm_a830_pack_ubo_descriptor(tbVa, sz,
++                                                  slotPtr(NM_A830_SLOT_BUFFER_BASE + slot))
++                    : nm_a830_pack_buffer_descriptor(tbVa, sz,
++                                                     slotPtr(NM_A830_SLOT_BUFFER_BASE + slot));
+                 if (pst != NM_EMIT_OK) {
+                     @synchronized(_cmdBuf) {
+                         _cmdBuf->_error = nm_make_error(
+@@ -14094,7 +14108,7 @@
+     for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
+         NMV2Texture *tex = _boundTextures[t];
+         if (tex) {
+-            if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
++            if (![tex _packA830Descriptor:slotPtr(NM_A830_SLOT_TEXTURE_BASE + t)]) {
+                 nm_v2_diag_logf("compute texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.width,
+                                 (unsigned long)tex->_desc.height, (unsigned long)tex->_bytesPerRow,
+@@ -14121,15 +14135,15 @@
+     for (uint32_t s = 0; s < kNMV2MaxSamplerSlots; ++s) {
+         NMV2SamplerState *samp = _boundSamplers[s];
+         if (samp) {
+-            memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), samp->_a740Descriptor,
+-                   NM_A740_BINDLESS_DESC_BYTES);
++            memcpy(slotPtr(NM_A830_SLOT_SAMPLER_BASE + s), samp->_a830Descriptor,
++                   NM_A830_BINDLESS_DESC_BYTES);
+         }
+     }
+     for (uint32_t i = 0; i < _pipeline->_inlineSamplerCount && i < kNMV2MaxInlineSamplers; ++i) {
+         const NMV2InlineSamplerSlot &is = _pipeline->_inlineSamplers[i];
+-        if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+-            is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+-            memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
++        if (is.slot >= NM_A830_SLOT_INLINE_SAMP_BASE &&
++            is.slot < NM_A830_SLOT_INLINE_SAMP_BASE + NM_A830_SLOT_INLINE_SAMP_MAX) {
++            memcpy(slotPtr(is.slot), is.dwords, NM_A830_BINDLESS_DESC_BYTES);
+         }
+     }
+ 
+@@ -14161,7 +14175,7 @@
+         const uint32_t dpVec4 = _pipeline->_wgoffsetConstid / 4u;
+         const uint32_t sgSize = _pipeline->_subgroupSize
+             ? _pipeline->_subgroupSize
+-            : (_pipeline->_threadsizeMode ? 128u : 64u);
++            : 64u;
+         const uint32_t sgShift = (sgSize >= 128u) ? 7u : 6u;
+         const uint32_t dpWords[16] = {
+             (uint32_t)threadgroupsPerGrid.width,
+@@ -15049,8 +15063,8 @@
+                                      uint32_t inlineSampCount,
+                                      uint32_t fbFetchMask) -> BOOL {
+             const size_t poolBytes = usesArgbuf
+-                ? (size_t)NM_A740_BINDLESS_ARGBUF_TABLE_BYTES
+-                : (size_t)NM_A740_BINDLESS_TABLE_BYTES;
++                ? (size_t)NM_A830_BINDLESS_ARGBUF_TABLE_BYTES
++                : (size_t)NM_A830_BINDLESS_TABLE_BYTES;
+             uint64_t descPoolOff = 0ULL;
+             NMV2TransientBO *descPool = [_cmdBuf _allocDescArenaSliceBytes:poolBytes outOffset:&descPoolOff];
+             if (!descPool || !descPool->_res.cpu_ptr) {
+@@ -15059,7 +15073,7 @@
+             }
+             uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+-                return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
++                return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A830_BINDLESS_DESC_BYTES);
+             };
+ 
+             std::vector<uint64_t> refIds;
+@@ -15164,11 +15178,11 @@
+                     }
+                     const NmEmitStatus pst = (isUbo && chosenBuf)
+                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
+-                                                  slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
++                                                  slotPtr(NM_A830_SLOT_BUFFER_BASE + slot), &chosenResVal,
+                                                   nullptr, YES)
+                         : (isUbo
+-                            ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+-                            : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
++                            ? nm_a830_pack_ubo_descriptor(va, sz, slotPtr(NM_A830_SLOT_BUFFER_BASE + slot))
++                            : nm_a830_pack_buffer_descriptor(va, sz, slotPtr(NM_A830_SLOT_BUFFER_BASE + slot)));
+                     if (pst != NM_EMIT_OK) {
+                         [self _recordError:NM_V2_ERR_INVALID_ARG
+                                    message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+@@ -15190,7 +15204,7 @@
+             for (uint32_t t = 0; t < kNMV2MaxTextureSlots; ++t) {
+                 NMV2Texture *tex = (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
+                 if (tex) {
+-                    if (![tex _packA740Descriptor:slotPtr(NM_A740_SLOT_TEXTURE_BASE + t)]) {
++                    if (![tex _packA830Descriptor:slotPtr(NM_A830_SLOT_TEXTURE_BASE + t)]) {
+                         nm_v2_diag_logf("graphics set %u texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                         bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                         (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+@@ -15220,22 +15234,22 @@
+             for (uint32_t s = 0; s < kNMV2MaxSamplerSlots; ++s) {
+                 NMV2SamplerState *samp = (samps && samps[s]) ? samps[s] : ((fallbackSamps && fallbackSamps[s]) ? fallbackSamps[s] : nil);
+                 if (samp) {
+-                    memcpy(slotPtr(NM_A740_SLOT_SAMPLER_BASE + s), samp->_a740Descriptor,
+-                           NM_A740_BINDLESS_DESC_BYTES);
++                    memcpy(slotPtr(NM_A830_SLOT_SAMPLER_BASE + s), samp->_a830Descriptor,
++                           NM_A830_BINDLESS_DESC_BYTES);
+                 }
+             }
+             for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                 const NMV2InlineSamplerSlot &is = inlineSamps[i];
+-                if (is.slot >= NM_A740_SLOT_INLINE_SAMP_BASE &&
+-                    is.slot < NM_A740_SLOT_INLINE_SAMP_BASE + NM_A740_SLOT_INLINE_SAMP_MAX) {
+-                    memcpy(slotPtr(is.slot), is.dwords, NM_A740_BINDLESS_DESC_BYTES);
++                if (is.slot >= NM_A830_SLOT_INLINE_SAMP_BASE &&
++                    is.slot < NM_A830_SLOT_INLINE_SAMP_BASE + NM_A830_SLOT_INLINE_SAMP_MAX) {
++                    memcpy(slotPtr(is.slot), is.dwords, NM_A830_BINDLESS_DESC_BYTES);
+                 }
+             }
+             // Layer 2/7 GMEM: ONLY bind/ref _colorAttachments[0..7] into FB fetch slots 192..199 when
+             // the fragment shader genuinely declares [[color(i)]] framebuffer fetch.
+             for (uint32_t mi = 0; mi < 8u; ++mi) {
+                 if (_colorAttachments[mi] && (fbFetchMask & (1u << mi)) != 0u) {
+-                    if (![_colorAttachments[mi] _packA740Descriptor:slotPtr(NM_A740_SLOT_FB_FETCH_BASE + mi)]) {
++                    if (![_colorAttachments[mi] _packA830Descriptor:slotPtr(NM_A830_SLOT_FB_FETCH_BASE + mi)]) {
+                         [self _recordError:NM_V2_ERR_INVALID_ARG
+                                    message:[NSString stringWithFormat:@"graphics FB-fetch color[%u] descriptor pack failed", mi]];
+                         return NO;
+@@ -16392,10 +16406,7 @@
+         return nil;
+     }
+ 
+-    // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
+-    // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
+-    // CPU-accessible Shared/Managed, MSAA, IOSurface, scanout, and buffer-aliased textures stay Linear.
+-    // Diagnostic override: NATIVE_METAL_DISABLE_UBWC=1.
++    // NM_LAYOUT_UBWC_4 is the shared schema tag; Gen8 descriptors encode UBWC 5.
+     static BOOL sDisableUbwc = NO;
+     static dispatch_once_t sDisableUbwcOnce;
+     dispatch_once(&sDisableUbwcOnce, ^{
+@@ -16412,27 +16423,19 @@
+     }
+     const NSUInteger layers = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+-    const BOOL is2dOrMsaa =
+-        (desc.textureType == MTLTextureType2D || desc.textureType == MTLTextureType2DMultisample);
+-
+-    // Phase 3 Layer 3 + #228.2 + Layer 8A:
+-    // - Depth/Stencil NEVER uses NM_LAYOUT_LINEAR on Adreno 740 HW (Mesa fd6_layout.c:158,163;
+-    //   tu_cmd_buffer.cc:798): allocate D32F/D16 (1x/2x/4x MSAA, width >= 16) as UBWC 4.0 when
+-    //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
+-    // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
+-    //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
+-    NmA740Ubwc4Layout ubwc{};
+-    const BOOL ubwcEligible =
+-        !sDisableUbwc &&
+-        is2dOrMsaa &&
+-        mips == 1 && layers == 1 &&
+-        desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+-        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
+-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
+-         (!isDepthStencil && sampleCount == 1 &&
+-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
++    if (fmt == NM_FMT_NONE) return nil;
++    // metal-plan layout.rs:base_cpp_ubwc does not admit SNORM for compressed allocations.
++    const BOOL snorm = fmt == NM_FMT_R8_SNORM || fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RGBA8_SNORM;
++    // The FFI allocation has no sample-count field: a matching pitch alone does not
++    // distinguish MSAA metadata. Use TILE6_3 for multisampled depth/stencil.
++    NmA830Ubwc5Layout ubwc{};
++    const BOOL ubwcEligible = !sDisableUbwc && !snorm && desc.textureType == MTLTextureType2D &&
++        sampleCount == 1 && mips == 1 && layers == 1 && desc.width >= NM_A830_UBWC_MIN_WIDTH &&
++        !(desc.usage & MTLTextureUsagePixelFormatView) &&
++        (!isDepthStencil || nm_v2_is_depth_ubwc_format(fmt)) &&
++        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
+     if (ubwcEligible &&
+-        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++        nm_a830_compute_ubwc5_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                      (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
+         NmV2ResourceInfo info{};
+         if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
+@@ -16460,8 +16463,8 @@
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
+         }
+-        NmA740Tiled63Layout tiled{};
+-        const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++        NmA830Tiled63Layout tiled{};
++        const NmEmitStatus tst = nm_a830_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                                 (uint32_t)sampleCount, (uint32_t)layers, &tiled);
+         if (tst != NM_EMIT_OK) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
+@@ -16549,6 +16552,7 @@
+     const NSUInteger sampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (sampleCount != 1 && sampleCount != 2 && sampleCount != 4) return nil;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
++    if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt)) return nil;
+     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+     if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "zero_bpr_or_unmapped_fmt", desc, fmt, 0);
+@@ -16780,7 +16784,8 @@
+     // bounds BEFORE taking EITHER the all-direct fast path OR shadow path!
+     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
+-    if (fmt == NM_FMT_NONE || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
++    if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt) ||
++        desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
+         desc.textureType != MTLTextureType2D ||
+         reqMips > 1 || reqSlices > 1 || desc.depth > 1) {
+         if (p0NeedsShadow || p1NeedsShadow) {
+@@ -17137,7 +17142,8 @@
+     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
+     size_t sliceLastRowBytes = bpr;
+-    if (fmt == NM_FMT_NONE || bpp == 0 || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
++    if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt) ||
++        bpp == 0 || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
+         desc.textureType != MTLTextureType2D ||
+         reqMips > 1 || reqSlices > 1 || desc.depth > 1 ||
+         !nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, sliceAccessible, desc.width, desc.height,
+@@ -17279,8 +17285,8 @@
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+     if (isDepthStencil) {
+         if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++        NmA830Tiled63Layout tiled{};
++        if (nm_a830_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
+             return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
+         }
+@@ -17856,29 +17862,6 @@
+ }
+ #endif
+ 
+-static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+-    NMV2Function *fn = [[NMV2Function alloc] init];
+-    fn->_device = device;
+-    fn->_name = @"__nm_empty_depth_only_fs";
+-    fn->_functionType = MTLFunctionTypeFragment;
+-    // Exact A740 IR3 cat0 OPC_END (6 << 55 => hi word 0x03000000) + nops, 128B (1 instrlen block).
+-    uint32_t stub[32]{};
+-    stub[1] = 0x03000000u;
+-    fn->_ir3Bytecode = [NSData dataWithBytes:stub length:sizeof(stub)];
+-    fn->_instrlenBlocks = 1u;
+-    // Mesa freedreno_devices.py:822 (a7xx_gen2 A740 fs_must_have_non_zero_constlen_quirk, #240.3):
+-    // FS CONSTLEN must be >= 4 vec4s on Adreno 740.
+-    fn->_constlenVec4s = 4u;
+-    fn->_fullRegs = 0u;
+-    fn->_halfRegs = 0u;
+-    fn->_branchstack = 0u;
+-    fn->_usesDescSet1 = YES;
+-    fn->_hasBindingReflection = YES;
+-    const char *tag = "nm-a740-empty-depth-only-fs-v1";
+-    CC_SHA256(tag, (CC_LONG)strlen(tag), fn->_bitCodeHash);
+-    return fn;
+-}
+-
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                               label:(NSString *)label
+@@ -17989,18 +17972,19 @@
+         }
+     }
+ 
+-    // C2-P0.6: Ensure device-level A740 PVT_MEM scratch BO BEFORE publishing compute PSO.
++    // Allocate scratch before publishing the PSO.
+     NMV2TransientBO *pvtBO = nil;
+     uint32_t pvtPerItem = 0u, pvtPerSp = 0u;
+     if (fn->_pvtmemSizeBytes > 0u) {
+         uint64_t pvtTotalBo = 0ULL;
+-        if (!nm_v2_compute_a740_pvtmem_layout(fn->_pvtmemSizeBytes, &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
+-            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 740 limit");
++        if (!nm_v2_compute_a830_pvtmem_layout(fn->_pvtmemSizeBytes, fn->_pvtmemPerWave,
++                                              &pvtPerItem, &pvtPerSp, &pvtTotalBo)) {
++            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"compute shader pvtmem size exceeds Adreno 830 limit");
+             return nil;
+         }
+         pvtBO = [st _ensurePvtMemBOForTotalBytes:pvtTotalBo perWave:fn->_pvtmemPerWave];
+         if (!pvtBO) {
+-            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 740 compute PVT_MEM scratch BO");
++            if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate Adreno 830 compute PVT_MEM scratch BO");
+             return nil;
+         }
+     }
+@@ -18039,11 +18023,6 @@
+     pso->_halfRegs = fn->_halfRegs;
+     pso->_branchstack = fn->_branchstack;
+     pso->_sharedSizeBytes = fn->_sharedSizeBytes;
+-    // D1-P0.2: Trust reflected NM_AIR_REFL_DOUBLE_THREADSIZE exclusively when compiled via air-to-nir
+-    // (on A740 a7xx_gen2, full_regs > 12 MUST stay THREAD64 — never override to THREAD128!).
+-    pso->_threadsizeMode = isAirCompiled
+-        ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
+-        : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));
+     // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4).
+     pso->_reflectFlags = ((fn->_shaderFlags & 1u) ? (1u << 0) : 0u) |
+                          (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+@@ -18178,38 +18157,19 @@
+         return nil;
+     }
+ 
+-    BOOL hasAnyColorAttachment = NO;
+-    for (NSUInteger i = 0; i < 8; ++i) {
+-        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+-        if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
+-            hasAnyColorAttachment = YES;
+-            break;
+-        }
+-    }
+-
+     NMV2Function *vsFn = (NMV2Function *)descriptor.vertexFunction;
+-    NMV2Function *fsFn = nil;
+-    BOOL synthesizedEmptyDepthFs = NO;
+     if (!descriptor.fragmentFunction) {
+-        // #237.2: Metal allows fragmentFunction == nil for depth-only / shadow-map pipelines!
+-        if (hasAnyColorAttachment) {
+-            if (error) {
+-                *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+-                                       @"render pipeline with color attachments requires a fragment function");
+-            }
+-            return nil;
+-        }
+-        fsFn = nm_v2_make_empty_depth_only_fs((id<MTLDevice>)self);
+-        synthesizedEmptyDepthFs = YES;
+-    } else if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Adreno 830 requires a compiled fragment function");
++        return nil;
++    }
++    if (![descriptor.fragmentFunction isKindOfClass:[NMV2Function class]]) {
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                    @"render pipeline requires valid NativeAdrenoMetalV2 fragment function");
+         }
+         return nil;
+-    } else {
+-        fsFn = (NMV2Function *)descriptor.fragmentFunction;
+     }
++    NMV2Function *fsFn = (NMV2Function *)descriptor.fragmentFunction;
+ 
+     std::vector<uint8_t> linkedHashes;
+     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
+@@ -18231,26 +18191,23 @@
+         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+         if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) return nil;
+     }
+-    if (!synthesizedEmptyDepthFs) {
+-        const BOOL fsHasAirSource =
+-            (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
+-            (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
+-        if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 && fsHasAirSource) {
+-            NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
+-            if (!nm_v2_compile_air_function_ex(st, linkedFs, nil, descriptor.fragmentLinkedFunctions,
+-                                               NO, YES, nullptr, error)) return nil;
+-            fsFn = linkedFs;
+-        } else if (fsHasAirSource) {
+-            if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
+-                                               NO, YES, nullptr, error)) return nil;
+-        }
++    const BOOL fsHasAirSource =
++        (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
++        (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
++    if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 && fsHasAirSource) {
++        NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
++        if (!nm_v2_compile_air_function_ex(st, linkedFs, nil, descriptor.fragmentLinkedFunctions,
++                                           NO, YES, nullptr, error)) return nil;
++        fsFn = linkedFs;
++    } else if (fsHasAirSource) {
++        if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
++                                           NO, YES, nullptr, error)) return nil;
+     }
+ #else
+-    (void)synthesizedEmptyDepthFs;
+     if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
+     if (fsResolvedLinked.count > 0) missingLinked += (uint32_t)fsResolvedLinked.count;
+ #endif
+-    // Contract 7 strict honesty: NEVER succeed without compiled A740 IR3 bytecode for BOTH stages.
++    // Both stages require compiled IR3 bytecode.
+     if (!vsFn->_ir3Bytecode || vsFn->_ir3Bytecode.length == 0 ||
+         !fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) {
+         if (error) {
+@@ -18368,7 +18325,7 @@
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
+-        if (mapped == NM_FMT_NONE) {
++        if (mapped == NM_FMT_NONE || nm_v2_is_depth_stencil_format(mapped)) {
+             nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported colorAttachments[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,
+                             vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+@@ -18538,6 +18495,14 @@
+     for (int i = 0; i < 8; ++i) attFmts[i] = mrtExt.mrts[i].pixel_format;
+     attFmts[8] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.depthAttachmentPixelFormat);
+     attFmts[9] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat);
++    if ((descriptor.depthAttachmentPixelFormat != MTLPixelFormatInvalid &&
++         attFmts[8] != NM_FMT_DEPTH16_UNORM && attFmts[8] != NM_FMT_DEPTH32_FLOAT &&
++         attFmts[8] != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
++        (descriptor.stencilAttachmentPixelFormat != MTLPixelFormatInvalid &&
++         attFmts[9] != NM_FMT_STENCIL8 && attFmts[9] != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported depth or stencil format");
++        return nil;
++    }
+     const uint32_t sampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+     if (sampleCount != 1u && sampleCount != 2u && sampleCount != 4u) {
+         nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported sampleCount=%u vs=%s fs=%s)",
+@@ -18652,7 +18617,8 @@
+     if (vsFn->_pvtmemSizeBytes > 0u) {
+         uint32_t perItem = 0u, perSp = 0u;
+         uint64_t totalBo = 0ULL;
+-        if (!nm_v2_compute_a740_pvtmem_layout(vsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
++        if (!nm_v2_compute_a830_pvtmem_layout(vsFn->_pvtmemSizeBytes, vsFn->_pvtmemPerWave,
++                                              &perItem, &perSp, &totalBo) ||
+             !(vsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perWave:vsFn->_pvtmemPerWave])) {
+             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+@@ -18667,7 +18633,8 @@
+     if (fsFn->_pvtmemSizeBytes > 0u) {
+         uint32_t perItem = 0u, perSp = 0u;
+         uint64_t totalBo = 0ULL;
+-        if (!nm_v2_compute_a740_pvtmem_layout(fsFn->_pvtmemSizeBytes, &perItem, &perSp, &totalBo) ||
++        if (!nm_v2_compute_a830_pvtmem_layout(fsFn->_pvtmemSizeBytes, fsFn->_pvtmemPerWave,
++                                              &perItem, &perSp, &totalBo) ||
+             !(fsPvtBO = [st _ensurePvtMemBOForTotalBytes:totalBo perWave:fsFn->_pvtmemPerWave])) {
+             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+@@ -18681,25 +18648,10 @@
+     }
+ 
+ #if NM_V2_HAS_AIR_COMPILER
+-    if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+-        NmAirReflection emptyFsRefl{};
+-        emptyFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+-        emptyFsRefl.fs_face_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_coord_zw_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_depth_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+-        emptyFsRefl.fs_primid_loc = 255u;
+-        emptyFsRefl.fs_viewid_loc = 255u;
+-        for (int i = 0; i < 8; ++i) emptyFsRefl.fs_mrt_regid[i] = NM_AIR_INVALID_REGID;
+-        for (int i = 0; i < 7; ++i) emptyFsRefl.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+-        const NmAirReflection *fsReflPtr =
+-            fsFn->_hasAirCompiled ? &fsFn->_airCompiled.reflection : &emptyFsRefl;
++    if (vsFn->_hasAirCompiled && fsFn->_hasAirCompiled) {
+         NmAirVsFsLinkage link{};
+-        const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
++        const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection,
++                                                      &fsFn->_airCompiled.reflection, &link);
+         if (linkSt != NM_AIR_OK) {
+             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
+             nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
+@@ -18903,19 +18855,19 @@
+ - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {
+     NMV2SamplerState *s = [[NMV2SamplerState alloc] init];
+     s->_device = (id<MTLDevice>)self;
+-    NmA740SamplerDescParams sp{};
++    NmA830SamplerDescParams sp{};
+     sp.max_anisotropy = 1u;
+     sp.lod_min_clamp = 0.0f;
+     sp.lod_max_clamp = 1000.0f;
+     if (descriptor) {
+         sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++            ? NM_A830_FILTER_LINEAR : NM_A830_FILTER_NEAREST;
+         sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+-            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
++            ? NM_A830_FILTER_LINEAR : NM_A830_FILTER_NEAREST;
+         switch (descriptor.mipFilter) {
+-            case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A740_MIP_NEAREST; break;
+-            case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A740_MIP_LINEAR; break;
+-            default:                         sp.mip_filter = NM_A740_MIP_NONE; break;
++            case MTLSamplerMipFilterNearest: sp.mip_filter = NM_A830_MIP_NEAREST; break;
++            case MTLSamplerMipFilterLinear:  sp.mip_filter = NM_A830_MIP_LINEAR; break;
++            default:                         sp.mip_filter = NM_A830_MIP_NONE; break;
+         }
+         sp.max_anisotropy = descriptor.maxAnisotropy ? (uint32_t)descriptor.maxAnisotropy : 1u;
+         sp.addr_s = nm_v2_map_sampler_addr(descriptor.sAddressMode);
+@@ -18931,7 +18883,7 @@
+         sp.lod_max_clamp = descriptor.lodMaxClamp;
+         s->_label = [descriptor.label copy];
+     }
+-    if (nm_a740_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {
++    if (nm_a830_pack_sampler_descriptor(&sp, s->_a830Descriptor) != NM_EMIT_OK) {
+         return nil;
+     }
+     return s;
+--- a/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
++++ b/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
+@@ -110,7 +110,7 @@
+ typedef struct NmA830TextureDescParams {
+     uint64_t gpu_va;               /* 64B aligned (4 KiB for UBWC/TILED_6_3); Plane 0 / Y base */
+     uint64_t plane1_gpu_va;        /* Multi-plane YCbCr Plane 1 / U(V) base (64B aligned) */
+-    uint64_t plane2_gpu_va;        /* Optional 3-plane YCbCr Plane 2 / V base (64B aligned, 0 for 2-plane) */
++    uint64_t plane2_gpu_va;        /* Must be 0 for 420v, 420f and P010. */
+     uint32_t width;
+     uint32_t height;
+     uint32_t depth_or_layers;      /* >= 1 (for CUBE, divisible by 6) */
+@@ -122,8 +122,8 @@
+     uint16_t pixel_format;         /* NmPixelFormat */
+     uint16_t layout;               /* NmImageLayout (LINEAR, TILED_6_3, UBWC_4/5) */
+     uint32_t tex_type;             /* NmA830TexType */
+-    uint32_t chroma_midpoint_x;    /* 1 => UV_OFFSET_H = 0.5 */
+-    uint32_t chroma_midpoint_y;    /* 1 => UV_OFFSET_V = 0.5 */
++    uint32_t chroma_midpoint_x;    /* FDL_CHROMA_LOCATION_MIDPOINT */
++    uint32_t chroma_midpoint_y;
+     uint32_t is_mutable;           /* 1 => A8XX_TEX_MEMOBJ_5_MUTABLEEN */
+     uint32_t is_gmem_tile_read;    /* 1 => TILE6_2 GMEM texture read (pass raw gmem_offset, NOT +gmem_base) */
+ } NmA830TextureDescParams;
+@@ -146,6 +146,17 @@
+     float    lod_bias;
+ } NmA830SamplerDescParams;
+ 
++typedef struct NmA830Tiled63Layout {
++    uint32_t pixel_pitch;
++    uint32_t layer_size;
++    uint64_t total_bo_bytes;
++} NmA830Tiled63Layout;
++
++/* Single-level TILE6_3 depth/stencil, including the separate S8 plane of D32FS8. */
++NmEmitStatus nm_a830_compute_tiled63_layout(uint32_t width, uint32_t height,
++                                            uint16_t pixel_format, uint32_t sample_count,
++                                            uint32_t layers, NmA830Tiled63Layout *out_layout);
++
+ /* Compute exact Adreno 830 UBWC 5.0 macrotile + flag metadata layout (Mesa 85fda3b36405 fd6_layout.c). */
+ NmEmitStatus nm_a830_compute_ubwc5_layout(uint32_t width,
+                                           uint32_t height,
+--- a/cpp/pm4-a830/src/descriptors_a830.cpp
++++ b/cpp/pm4-a830/src/descriptors_a830.cpp
+@@ -154,26 +154,26 @@
+     }
+ }
+ 
+-bool ubwc5_block_dims(uint32_t cpp_times_samples, uint32_t &bw, uint32_t &bh,
+-                      uint32_t &pitch_align, uint32_t &height_align) {
+-    // Mesa 85fda3b36405 fd6_layout.c fdl6_tile_alignment + ubwc_blockwidth table (A7xx/A8xx).
+-    switch (cpp_times_samples) {
+-        case 2u:
+-            bw = 16u; bh = 8u; pitch_align = 128u; height_align = 32u; return true;
+-        case 4u:
+-            bw = 16u; bh = 4u; pitch_align = 256u; height_align = 16u; return true;
+-        case 8u:
+-            bw = 8u;  bh = 4u; pitch_align = 256u; height_align = 16u; return true;
+-        case 16u:
+-            bw = 4u;  bh = 4u; pitch_align = 256u; height_align = 16u; return true;
+-        case 32u:
+-            bw = 4u;  bh = 2u; pitch_align = 256u; height_align = 16u; return true;
+-        case 64u:
+-            bw = 2u;  bh = 2u; pitch_align = 256u; height_align = 16u; return true;
+-        default:
+-            // Note: 1bpp (8-bit single-plane) UBWC disabled conservatively pending silicon quirk gate.
+-            return false;
++// Mesa 85fda3b36405 fd6_layout.c:17-92,216 and freedreno_layout.h:344-354.
++struct TileGeometry {
++    uint32_t pitch_align;
++    uint32_t height_align;
++    uint32_t block_width;
++    uint32_t block_height;
++};
++
++TileGeometry tile_geometry(uint16_t fmt, uint32_t cpp, uint32_t samples) {
++    if (samples == 1 && (fmt == NM_FMT_RG8_UNORM || fmt == NM_FMT_RG8_SNORM ||
++                         fmt == NM_FMT_RG8_UINT || fmt == NM_FMT_RG8_SINT)) {
++        return {128, 32, 16, 8};
+     }
++    const uint32_t bytes = cpp * samples;
++    const uint32_t pitch = bytes == 1 ? 128 : std::max(4u, bytes) * 64u;
++    if (cpp <= 2 && samples > 1) {
++        return {pitch, 16, samples == 2 ? 8u : 4u, samples == 8 ? 2u : 4u};
++    }
++    return {pitch, bytes == 1 ? 32u : 16u, std::clamp(64u / bytes, 4u, 16u),
++            bytes == 32 ? 2u : 4u};
+ }
+ 
+ void format_default_swizzle_a8xx(uint16_t fmt, enum a8xx_tex_swiz base[4]) {
+@@ -265,6 +265,35 @@
+ 
+ extern "C" {
+ 
++NmEmitStatus nm_a830_compute_tiled63_layout(uint32_t width, uint32_t height,
++                                            uint16_t pixel_format, uint32_t samples,
++                                            uint32_t layers, NmA830Tiled63Layout *out) {
++    if (!out || !width || !height || width > 16384 || height > 16384 || !layers || layers > 2048) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    if ((samples != 1 && samples != 2 && samples != 4) ||
++        (pixel_format != NM_FMT_DEPTH16_UNORM && pixel_format != NM_FMT_DEPTH32_FLOAT &&
++         pixel_format != NM_FMT_STENCIL8 && pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++    const uint32_t cpp = tex_format_cpp(pixel_format);
++    const auto tile = tile_geometry(pixel_format, cpp, samples);
++    const uint32_t pitch = align_up_u32(width * cpp * samples, tile.pitch_align);
++    uint64_t layer = align_up_u64(uint64_t(pitch) * align_up_u32(height, tile.height_align),
++                                  NM_A830_UBWC_BASE_ALIGN);
++    // metal-plan layout.rs: each combined slice has a separately tiled stencil plane.
++    if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        NmA830Tiled63Layout stencil{};
++        const auto status = nm_a830_compute_tiled63_layout(width, height, NM_FMT_STENCIL8,
++                                                            samples, 1, &stencil);
++        if (status != NM_EMIT_OK) return status;
++        layer += stencil.layer_size;
++    }
++    if (layer > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    *out = {pitch, static_cast<uint32_t>(layer), layer * layers};
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a830_compute_ubwc5_layout(uint32_t width,
+                                           uint32_t height,
+                                           uint16_t pixel_format,
+@@ -284,47 +313,43 @@
+         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     }
+     const uint32_t cpp = tex_format_cpp(pixel_format);
+-    if (cpp == 0u) {
++    if (!cpp || cpp * samples > 32 || pixel_format == NM_FMT_STENCIL8 ||
++        pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     }
+-    uint32_t bw = 0u, bh = 0u, pitch_align = 0u, height_align = 0u;
+-    if (!ubwc5_block_dims(cpp * samples, bw, bh, pitch_align, height_align)) {
+-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+-    }
+-
+-    std::memset(out_layout, 0, sizeof(*out_layout));
++    const auto [pitch_align, height_align, bw, bh] = tile_geometry(pixel_format, cpp, samples);
+     const uint32_t pixel_pitch = align_up_u32(width * cpp * samples, pitch_align);
+     const uint32_t pixel_h_aligned = align_up_u32(height, height_align);
+ 
+-    uint64_t pixel_layer = 0ULL;
+-    uint64_t flag_layer = 0ULL;
+-    uint32_t flag_pitch0 = 0u;
+-    uint32_t flag_h0 = 0u;
+-    for (uint32_t lvl = 0u; lvl < mip_levels; ++lvl) {
+-        const uint32_t w_l = std::max<uint32_t>(1u, width >> lvl);
+-        const uint32_t h_l = std::max<uint32_t>(1u, height >> lvl);
+-        const uint32_t p_l = align_up_u32(w_l * cpp * samples, pitch_align);
+-        const uint32_t ha_l = align_up_u32(h_l, height_align);
+-        pixel_layer += align_up_u64(static_cast<uint64_t>(p_l) * ha_l, 4096ULL);
+-
+-        const uint32_t blocks_w = (w_l + bw - 1u) / bw;
+-        const uint32_t blocks_h = (h_l + bh - 1u) / bh;
+-        const uint32_t fp_l = align_up_u32(blocks_w, NM_A830_UBWC_FLAG_PITCH_ALIGN);
+-        const uint32_t fh_l = align_up_u32(blocks_h, NM_A830_UBWC_FLAG_HEIGHT_ALIGN);
+-        if (lvl == 0u) {
+-            flag_pitch0 = fp_l;
+-            flag_h0 = fh_l;
+-        }
+-        flag_layer += static_cast<uint64_t>(fp_l) * fh_l;
++    // Mesa fd6_layout.c:225-243,253-288,325-343: minify the level-zero pitches,
++    // round each metadata plane independently, and skip flags on linear tail levels.
++    const bool mipmapped = mip_levels > 1;
++    const uint32_t meta_w = mipmapped ? std::bit_ceil(width) : width;
++    const uint32_t meta_h = mipmapped ? std::bit_ceil(height) : height;
++    const uint32_t flag_align = mipmapped ? 64u : NM_A830_UBWC_FLAG_HEIGHT_ALIGN;
++    const uint32_t flag_pitch0 = align_up_u32((meta_w + bw - 1) / bw, NM_A830_UBWC_FLAG_PITCH_ALIGN);
++    const uint32_t flag_h0 = align_up_u32((meta_h + bh - 1) / bh, flag_align);
++    const bool tile_all = pixel_format == NM_FMT_DEPTH16_UNORM || pixel_format == NM_FMT_DEPTH32_FLOAT;
++    uint64_t pixel_layer = 0, flag_layer = 0;
++    for (uint32_t level = 0; level < mip_levels; ++level) {
++        const bool tiled = tile_all || (width >> level) >= NM_A830_UBWC_MIN_WIDTH;
++        const uint32_t pitch = align_up_u32(std::max(1u, pixel_pitch >> level), pitch_align);
++        uint32_t rows = std::max(1u, height >> level);
++        if (tiled) rows = align_up_u32(rows, height_align);
++        if (level + 1 == mip_levels) rows = align_up_u32(rows, 4);
++        pixel_layer += uint64_t(pitch) * rows;
++        if (!tiled) continue;
++        pixel_layer = align_up_u64(pixel_layer, NM_A830_UBWC_BASE_ALIGN);
++        const uint32_t fp = align_up_u32(std::max(1u, flag_pitch0 >> level), NM_A830_UBWC_FLAG_PITCH_ALIGN);
++        const uint32_t fh = align_up_u32(std::max(1u, flag_h0 >> level), flag_align);
++        flag_layer += align_up_u64(uint64_t(fp) * fh, NM_A830_UBWC_FLAG_PLANE_ALIGN);
+     }
+-
+-    const uint64_t flag_layer_aligned = align_up_u64(flag_layer, NM_A830_UBWC_FLAG_PLANE_ALIGN);
+     const uint64_t pixel_layer_aligned = align_up_u64(pixel_layer, 4096ULL);
+-    if (flag_layer_aligned > 0x07FFF000ULL || pixel_layer_aligned > 0x7FFFF000ULL) {
++    if (flag_layer > 0x07FFF000ULL || pixel_layer_aligned > 0x7FFFF000ULL) {
+         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+     }
+ 
+-    const uint64_t flag_total = flag_layer_aligned * layers;
++    const uint64_t flag_total = flag_layer * layers;
+     const uint64_t pixel_total = pixel_layer_aligned * layers;
+ 
+     out_layout->block_width = bw;
+@@ -337,7 +362,7 @@
+     out_layout->pixel_offset = flag_total;
+     out_layout->flag_pitch = flag_pitch0;
+     out_layout->flag_height_aligned = flag_h0;
+-    out_layout->flag_layer_size = static_cast<uint32_t>(flag_layer_aligned);
++    out_layout->flag_layer_size = static_cast<uint32_t>(flag_layer);
+     out_layout->flag_total_bytes = flag_total;
+     out_layout->flag_logw = log2_ceil_u32((width + bw - 1u) / bw);
+     out_layout->flag_logh = log2_ceil_u32((height + bh - 1u) / bh);
+@@ -441,6 +466,15 @@
+         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     }
+ 
++    const bool is_depth_stencil =
++        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
++         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
++         params->pixel_format == NM_FMT_STENCIL8 ||
++         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++    if (params->layout == NM_LAYOUT_LINEAR && is_depth_stencil) {
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++
+     // Typed texture buffer (A8XX_TEX_MEMOBJ DESC_BUFFER with native 29-bit NUM_ELEMENTS)
+     if (params->tex_type == NM_A830_TEX_BUFFER) {
+         const uint32_t elem_size = tex_format_cpp(params->pixel_format);
+@@ -551,23 +585,16 @@
+             params->plane1_stride_bytes == 0u || (params->plane1_stride_bytes & 0x3Fu) != 0u) {
+             return NM_EMIT_ERR_INVALID_ALIGNMENT;
+         }
+-        if ((params->plane2_gpu_va & 0x3FULL) != 0ULL) {
+-            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        if ((params->plane1_stride_bytes >> 6) >
++            (A8XX_TEX_MEMOBJ_9_UV_PITCH__MASK >> A8XX_TEX_MEMOBJ_9_UV_PITCH__SHIFT)) {
++            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        if (params->tex_type == NM_A830_TEX_3D) {
++        if (params->tex_type != NM_A830_TEX_2D || samples > 1 || total_layers > 1 ||
++            params->layout != NM_LAYOUT_LINEAR || params->plane2_gpu_va) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+ 
+-        // Exact Mesa 85fda3b36405 + Elden turnip-r35b DESC_MULTI_PLANE layout:
+-        //   dw0..1: BASE_Y (0x3f aligned), TYPE (DEPTH omitted on multi-plane!)
+-        //   dw2:    WIDTH | HEIGHT
+-        //   dw3:    FMT | SWAP | SWIZ_{X,Y,Z,W}
+-        //   dw4:    TILE_MODE | (FLAG if UBWC) | SRGB | BASE_U_LO (TILE_ALL explicitly CLEARED!)
+-        //   dw5:    BASE_U_HI | (FLAG_BUFFER_PITCH if UBWC) | MUTABLEEN
+-        //   dw6:    TEX_LINE_OFFSET(y_pitch * 8) | MIPLVLS(0)
+-        //   dw7:    UV_OFFSET_H | UV_OFFSET_V
+-        //   dw8:    BASE_V_LO
+-        //   dw9:    BASE_V_HI | UV_PITCH(uv_pitch)
++        // IOSurface 420v/420f/P010 use one interleaved chroma plane.
+         std::memset(out_dwords, 0, NM_A830_BINDLESS_DESC_BYTES);
+         out_dwords[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL));
+         out_dwords[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL)) |
+@@ -581,22 +608,15 @@
+                         A8XX_TEX_MEMOBJ_3_SWIZ_Z(swiz_z) |
+                         A8XX_TEX_MEMOBJ_3_SWIZ_W(swiz_w);
+         out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(tile_mode) |
+-                        (is_ubwc ? A8XX_TEX_MEMOBJ_4_FLAG : 0u) |
+-                        (srgb ? A8XX_TEX_MEMOBJ_4_SRGB : 0u) |
+                         A8XX_TEX_MEMOBJ_4_BASE_U_LO(static_cast<uint32_t>(params->plane1_gpu_va & 0xFFFFFFFFULL));
+         out_dwords[5] = A8XX_TEX_MEMOBJ_5_BASE_U_HI(static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL)) |
+                         (params->is_mutable ? A8XX_TEX_MEMOBJ_5_MUTABLEEN : 0u);
+-        if (is_ubwc) {
+-            const uint32_t y_flag_pitch = align_up_u32((params->width + 31u) / 32u, NM_A830_UBWC_FLAG_PITCH_ALIGN);
+-            out_dwords[5] |= A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(y_flag_pitch);
+-        }
+         out_dwords[6] = A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(params->stride_bytes * 8u) |
+                         A8XX_TEX_MEMOBJ_6_MIPLVLS(0u);
+-        out_dwords[7] = A8XX_TEX_MEMOBJ_7_UV_OFFSET_H(params->chroma_midpoint_x ? 0.5f : 0.0f) |
+-                        A8XX_TEX_MEMOBJ_7_UV_OFFSET_V(params->chroma_midpoint_y ? 0.5f : 0.0f);
+-        out_dwords[8] = A8XX_TEX_MEMOBJ_8_BASE_V_LO(static_cast<uint32_t>(params->plane2_gpu_va & 0xFFFFFFFFULL));
+-        out_dwords[9] = A8XX_TEX_MEMOBJ_9_BASE_V_HI(static_cast<uint32_t>((params->plane2_gpu_va >> 32u) & 0x1FFFFULL)) |
+-                        A8XX_TEX_MEMOBJ_9_UV_PITCH(params->plane1_stride_bytes);
++        // fd6_view.cc:391-394: a half luma sample is a quarter chroma sample.
++        out_dwords[7] = A8XX_TEX_MEMOBJ_7_UV_OFFSET_H(params->chroma_midpoint_x ? 0.25f : 0.0f) |
++                        A8XX_TEX_MEMOBJ_7_UV_OFFSET_V(params->chroma_midpoint_y ? 0.25f : 0.0f);
++        out_dwords[9] = A8XX_TEX_MEMOBJ_9_UV_PITCH(params->plane1_stride_bytes);
+         return NM_EMIT_OK;
+     }
+ 
+@@ -617,10 +637,12 @@
+             return NM_EMIT_ERR_INVALID_ALIGNMENT;
+         }
+         const uint32_t cpp = tex_format_cpp(params->pixel_format);
+-        uint32_t bw = 0u, bh = 0u, pa = 256u, ha = 16u;
+-        if (ubwc5_block_dims(cpp * samples, bw, bh, pa, ha)) {
+-            pitchalign_shift = log2_exact_u32(pa);
++        const auto tile = tile_geometry(params->pixel_format, cpp, samples);
++        if (params->stride_bytes % tile.pitch_align ||
++            params->stride_bytes < params->width * cpp * samples) {
++            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+         }
++        pitchalign_shift = log2_exact_u32(tile.pitch_align);
+     }
+ 
+     uint32_t array_pitch = params->array_pitch_bytes;
+@@ -642,11 +664,6 @@
+         }
+     }
+ 
+-    const bool is_depth_stencil =
+-        (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+-         params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+-         params->pixel_format == NM_FMT_STENCIL8 ||
+-         params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+ 
+     std::memset(out_dwords, 0, NM_A830_BINDLESS_DESC_BYTES);
+     out_dwords[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL));
