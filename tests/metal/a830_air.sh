@@ -1,0 +1,37 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Input: crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll
+# at 46e7cc96a284150bdf19b4a6a7890b0a8bc0ef71. Only AIR data is used.
+set -eu -o pipefail
+out=${1:?erhai-build-air.py output directory required}
+host=$(uname -m)
+fixture=${2:?path to runtime_examples.ll required}
+compiler=${LLVM_AS:-llvm-as}
+source_dir=$(cd "$(dirname "$0")" && pwd)
+printf '%s  %s\n' 186eea4a11433b2c5be5fd4e540199ef647b631d2280be07ea56937761de6679 "$fixture" | shasum -a 256 -c -
+"$compiler" "$fixture" -o "$out/runtime_examples.air"
+for arch in "$host" arm64e; do
+    xcrun lipo "$out/$arch/libAdreno830Air.a" -verify_arch "$arch"
+    bin="$out/$arch/verify"
+    xcrun clang++ -target "$arch-apple-macos14.0" -std=c++20 -O2 -Wall -Wextra -Werror \
+        -I"$out/cpp/air-to-nir/include" -I"$source_dir/../../drivers/soc/gpu/Sm8750Gpu/board" \
+        "$source_dir/a830_air.cpp" "$out/$arch/libAdreno830Air.a" -lz -o "$bin"
+    xcrun lipo "$bin" -verify_arch "$arch"
+    xcrun otool -L "$bin" >"$bin.libs"
+    awk 'NR>1 && $1 !~ /^\/usr\/lib\/lib(z\.1|c\+\+\.1|System\.B)\.dylib$/ { print; exit 1 }' "$bin.libs"
+done
+export MESA_SHADER_CACHE_DIR="$out/cache"
+disasm="$out/$host/src/freedreno/isa/ir3-disasm"
+if "$out/$host/verify" "$out/runtime_examples.air" absent_entry "$out/absent.ir3"; then exit 1; fi
+test ! -e "$out/absent.ir3"
+for entry in scale_and_offset colored_vertex colored_fragment; do
+    code="$out/$entry.ir3"
+    "$out/$host/verify" "$out/runtime_examples.air" "$entry" "$code"
+    "$disasm" -c 44050001 "$code" >"$code.txt" 2>"$code.err"
+    test ! -s "$code.err" || { cat "$code.err" >&2; exit 1; }
+    grep -Eq '[[:space:])]end$' "$code.txt"
+    if grep -Ei 'unknown|invalid|\?\?\?' "$code.txt"; then exit 1; fi
+done
+for op in 'ldib\..*base0 .*, 0$' 'ldc\..*, 2$' 'mad\.f32 ' 'stib\..*base0 .*, 1$'; do
+    grep -E "$op" "$out/scale_and_offset.ir3.txt"
+done
