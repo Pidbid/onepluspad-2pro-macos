@@ -7,6 +7,17 @@
 #include <cstring>
 #include <span>
 
+// The compiler can replay a render pass only once. A full-panel RGBA target
+// exceeds A830_GMEM_BYTES even before the CCU and vertex partitions.
+extern "C" bool nm_a830_single_tile(uint32_t width, uint32_t height, uint16_t format, uint16_t layout) {
+    if (!width || !height || width > 16384 || height > 16384 || width % 16 || height % 4 ||
+        layout != NM_LAYOUT_LINEAR || (format != NM_FMT_RGBA8_UNORM && format != NM_FMT_BGRA8_UNORM)) return false;
+    const auto wide = (width + NM_ADRENO830_TILE_ALIGN_W - 1) / NM_ADRENO830_TILE_ALIGN_W;
+    const auto tall = (height + NM_ADRENO830_TILE_ALIGN_H - 1) / NM_ADRENO830_TILE_ALIGN_H;
+    const auto bytes = uint64_t(wide) * NM_ADRENO830_TILE_ALIGN_W * tall * NM_ADRENO830_TILE_ALIGN_H * 4;
+    return bytes <= nm::pm4_a830::compute_a830_gmem_cache_config(true).usable_gmem_bytes;
+}
+
 namespace adreno830 {
 namespace {
 using Builder = nm::pm4_a830::A830IbBuilder;
@@ -158,7 +169,8 @@ NmEmitStatus surface(Resources resources, const DrawState &s, const Attachment &
     if (a.store_action > NM_STORE_ACTION_STORE || a.sample_count != 1) return unsupported;
     if ((a.va | a.stride_bytes) & 63) return alignment;
     const auto *res = find(resources, a.va, a.size_bytes);
-    if (!res || res->gpu_addr.va != a.va || res->pixel_format != a.pixel_format || res->layout != a.layout ||
+    if (!res || !(res->visibility.gpu_access_mask & 2) || res->gpu_addr.va != a.va ||
+        res->pixel_format != a.pixel_format || res->layout != a.layout ||
         res->stride_bytes != a.stride_bytes || res->width != a.width || res->height != a.height) return bounds;
     dst.va = a.va;
     dst.pitch = a.stride_bytes;
@@ -299,10 +311,8 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     if (gmem) {
         const auto &a = p.colors[0];
         const auto *r = find(table, a.va, a.size_bytes);
-        if (s.colors != 1 || s.depthFormat || a.layout != NM_LAYOUT_LINEAR || !r ||
-            !(r->visibility.capability_flags & NM_VIS_GMEM_APPROVED_BY_BACKEND) ||
-            (a.pixel_format != NM_FMT_RGBA8_UNORM && a.pixel_format != NM_FMT_BGRA8_UNORM) ||
-            (s.width % 16) || (s.height % 4) || uint64_t(w) * h * 4 > nm::pm4_a830::compute_a830_gmem_cache_config(true).usable_gmem_bytes)
+        if (s.colors != 1 || s.depthFormat || !r || !(r->visibility.capability_flags & NM_VIS_GMEM_APPROVED_BY_BACKEND) ||
+            !nm_a830_single_tile(s.width, s.height, a.pixel_format, a.layout))
             return unsupported;
         s.tile = a;
     }
