@@ -55,9 +55,69 @@ struct Buffer {
     }
 };
 
-// One fresh connection, two disjoint mappings. No device command consumes either BO.
+inline void drainWrites()
+{
+    // 0023-turnip-darwin-native-a830.patch:49-54: drain write-combined CPU stores.
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
+enum class Completion { Verified, Failed, Uncertain };
+
 template<class IO>
-bool stage(IO &io, const Adreno830Fill &fill)
+Completion executeFill(IO &io, const Adreno830Fill &fill, const Buffer &target,
+                       uint64_t targetBytes, const Buffer &commands, uint64_t ibVa, size_t used)
+{
+    NativeAdrenoAbiStatus before{}, after{};
+    if (!io.call(NativeAdrenoMethodGetStatus, nullptr, 0, &before, sizeof(before))) return Completion::Failed;
+    auto *data = reinterpret_cast<volatile uint32_t *>(target.cpu);
+    const size_t first = fill.offset / sizeof(uint32_t);
+    const size_t end = first + fill.bytes / sizeof(uint32_t);
+    const size_t start = first ? first - 1 : first;
+    const size_t limit = end + (end < targetBytes / sizeof(uint32_t));
+    for (size_t i = start; i < limit; ++i) data[i] = ~fill.value;
+
+    // NativeAdrenoABI.h: submit queue zero and the used bytes, not the rounded mapping.
+    NativeAdrenoAbiSubmit request{};
+    request.buffer_count = 1;
+    request.buffers[0] = {commands.handle, ibVa, used};
+    NativeAdrenoAbiSubmitReply reply{};
+    drainWrites();
+    if (!io.call(NativeAdrenoMethodSubmit, &request, sizeof(request), &reply, sizeof(reply)) ||
+        !reply.fence || reply.fence > UINT32_MAX) {
+        std::fprintf(stderr, "A830 submit failed or did not return a valid fence; closing client\n");
+        return Completion::Uncertain;
+    }
+    // Same bounded user-client wait as board/tests/test_gpu_fault_tier_recovery.cpp: FenceDeadlineNs.
+    NativeAdrenoAbiWaitFence wait{reply.fence, 2'000'000'000};
+    if (!io.call(NativeAdrenoMethodWaitFence, &wait, sizeof(wait), nullptr, 0)) {
+        std::fprintf(stderr, "A830 fence %u not confirmed; closing client\n", uint32_t(reply.fence));
+        return Completion::Uncertain;
+    }
+    drainWrites();
+    if (!io.call(NativeAdrenoMethodGetStatus, nullptr, 0, &after, sizeof(after)) ||
+        before.faults != after.faults || before.suspends != after.suspends) {
+        std::fprintf(stderr, "A830 status unavailable or changed during submission\n");
+        return Completion::Failed;
+    }
+    for (size_t i = start; i < limit; ++i) {
+        const uint32_t expected = i >= first && i < end ? fill.value : ~fill.value;
+        if (data[i] != expected) {
+            std::fprintf(stderr, "A830 readback mismatch at word %zu\n", i);
+            return Completion::Failed;
+        }
+    }
+    std::printf("A830 fence %u completed; verified %zu GPU-written words, %zu guards; status unchanged\n",
+                uint32_t(reply.fence), end - first, limit - end + first - start);
+    return Completion::Verified;
+}
+
+// One fresh connection, two disjoint mappings. The caller always closes the session.
+template<class IO>
+bool stage(IO &io, const Adreno830Fill &fill, bool execute)
 {
     NativeAdrenoAbiParams params{};
     NativeAdrenoAbiDeviceInfo info{};
@@ -91,8 +151,15 @@ bool stage(IO &io, const Adreno830Fill &fill)
         auto *stream = reinterpret_cast<void *>(commands.cpu);
         const size_t used = ib.word_count() * sizeof(uint32_t);
         std::memcpy(stream, ib.words().data(), used);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        drainWrites();
         ok = *word == ~fill.value && std::memcmp(stream, ib.words().data(), used) == 0;
+        if (ok && execute) {
+            const auto result = executeFill(io, fill, target, targetBytes, commands, info.va_start + targetBytes, used);
+            // The IB references the target indirectly. Until the fence is known complete,
+            // only clientClose -> releaseAll (NativeAdrenoUserClient.cpp:320) drains both.
+            if (result == Completion::Uncertain) return false;
+            ok = result == Completion::Verified;
+        }
     }
     const bool freedCommands = commands.release(io);
     const bool freedTarget = target.release(io);
