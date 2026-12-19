@@ -39,12 +39,13 @@ struct Connection {
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: erhai-a830-map batch.bin\n");
+    const bool execute = argc == 3 && !std::strcmp(argv[1], "--execute-fill");
+    if (argc != 2 && !execute) {
+        std::fprintf(stderr, "usage: erhai-a830-map [--execute-fill] batch.bin\n");
         return 1;
     }
     Adreno830Fill fill;
-    if (!fill.read(argv[1])) return 1;
+    if (!fill.read(argv[argc - 1])) return 1;
     auto service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
     if (!service) {
         std::fprintf(stderr, "AGXAccelerator not found\n");
@@ -62,12 +63,13 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "cannot open NativeAdrenoMetal device: %#x\n", kr);
         return 1;
     }
-    const bool staged = adreno830::stage(io, fill);
+    const bool staged = adreno830::stage(io, fill, execute);
     const auto closed = IOServiceClose(io.port);
     if (!staged || closed != KERN_SUCCESS) {
-        std::fprintf(stderr, "A830 staging or teardown failed (close=%#x)\n", closed);
+        std::fprintf(stderr, "A830 %s probe failed (close=%#x)\n", execute ? "execution" : "mapping", closed);
         return 1;
     }
-    std::printf("A830 ABI v2: two BOs mapped, %u IB words CPU-verified, both released; no submission\n", fill.ibWords);
+    std::printf("A830 ABI v2: two BOs mapped, %u IB words CPU-verified, both released%s\n",
+                fill.ibWords, execute ? "" : "; no submission");
     return 0;
 }
