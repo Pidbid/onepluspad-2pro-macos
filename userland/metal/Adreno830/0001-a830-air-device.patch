@@ -1,0 +1,189 @@
+SPDX-License-Identifier: MIT
+Based on UniXNU/NativeMetal ed1ac63 and Thxsry/unixnu-elden dc8756a.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: MIT
+-// NativeAdrenoMetalV2 — Ultra-thin arm64e Objective-C++ Metal plugin for Adreno 740 (0x43050a01).
++// NativeAdrenoMetalV2 — arm64e Objective-C++ Metal plugin for Adreno 830.
+ // Phase 2 Compute + Blit + IOSurface + macOS 27.3 Private SPIs backed by Rust `native-metal-v2-ffi`
+ // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
+ 
+@@ -1173,10 +1173,15 @@
+     if (!_backendBox) return nil;
+     _acceleratorPort = _backendBox->_acceleratorPort;
+     _dev = _backendBox->_dev;
+-    if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
+-        _registryID = 0x43050a01ULL;
++    if (IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS ||
++        nm_v2_device_get_info(_dev, &_devInfo) != NM_V2_OK ||
++        (_devInfo.chip_id != NM_ADRENO830_CHIP_ID && _devInfo.chip_id != NM_ADRENO830_CHIP_ID_KGSL)) {
++        return nil;
+     }
+-    nm_v2_device_get_info(_dev, &_devInfo);
++    if (nm_air_compiler_create(_devInfo.chip_id, &_airCompiler) != NM_AIR_OK ||
++        !nm_air_compiler_has_mesa_backend(_airCompiler)) {
++        return nil;
++    }
+     dispatch_queue_attr_t compAttr = dispatch_queue_attr_make_with_autorelease_frequency(
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+         DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+@@ -1256,9 +1261,6 @@
+             dispatch_resume(_ioSurfaceMemPressureSource);
+         }
+     }
+-#if NM_V2_HAS_AIR_COMPILER
+-    nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &_airCompiler);
+-#endif
+     return self;
+ }
+ 
+@@ -7567,7 +7569,7 @@
+ };
+ 
+ // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
+-// MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
++// MTLFunctionConstantValues + optional MTLLinkedFunctions into Adreno IR3 + C ABI v3 reflection.
+ // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st`, never `st` -> `fn`) with fast-path
+ // reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
+ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -7670,18 +7672,18 @@
+         bool haveKey = false;
+         bool cacheHit = false;
+         if (!captureDebug && (cacheDir || seedDir)) {
+-            if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &req, &cacheKey) == NM_AIR_OK) {
++            if (nm_air_cache_compute_key(st->_devInfo.chip_id, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+         }
+         if (haveKey && cacheDir) {
+-            if (nm_air_cache_load(cacheDir, NM_AIR_CHIP_ADRENO_740, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++            if (nm_air_cache_load(cacheDir, st->_devInfo.chip_id, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+             }
+         }
+         if (!cacheHit && haveKey && seedDir && (!cacheDir || strcmp(seedDir, cacheDir) != 0)) {
+-            if (nm_air_cache_load(seedDir, NM_AIR_CHIP_ADRENO_740, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++            if (nm_air_cache_load(seedDir, st->_devInfo.chip_id, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+             }
+@@ -11276,7 +11278,7 @@
+         if (cSamples != 1u && cSamples != 2u && cSamples != 4u) {
+             @synchronized(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                       @"color attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
++                                       @"color attachment MSAA sampleCount only supports 1, 2, or 4");
+             }
+             return nil;
+         }
+@@ -11443,7 +11445,7 @@
+         if (dSamples != 1u && dSamples != 2u && dSamples != 4u) {
+             @synchronized(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                       @"depth attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
++                                       @"depth attachment MSAA sampleCount only supports 1, 2, or 4");
+             }
+             return nil;
+         }
+@@ -11534,7 +11536,7 @@
+         if (sSamples != 1u && sSamples != 2u && sSamples != 4u) {
+             @synchronized(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                       @"stencil attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
++                                       @"stencil attachment MSAA sampleCount only supports 1, 2, or 4");
+             }
+             return nil;
+         }
+@@ -13459,7 +13461,7 @@
+     if (totalShared > 32768ULL) {
+         @synchronized(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+-                                            @"compute total threadgroup memory exceeds 32 KiB Adreno 740 limit");
++                                            @"compute total threadgroup memory exceeds 32 KiB limit");
+         }
+         return NO;
+     }
+@@ -15758,13 +15760,13 @@
+     return w ? w : self;
+ }
+ 
+-- (NSString *)name { return @"Qualcomm Adreno 740 (NativeMetal V2)"; }
++- (NSString *)name { return @"Qualcomm Adreno 830 (NativeMetal V2)"; }
+ - (uint64_t)registryID {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return st ? st->_registryID : 0x43050a01ULL;
++    return st ? st->_registryID : 0;
+ }
+ - (BOOL)isBuiltIn { return YES; }
+-- (BOOL)isSystemDefaultDevice { return YES; }
++- (BOOL)isSystemDefaultDevice { return NO; }
+ - (BOOL)isLowPower { return NO; }
+ - (BOOL)isHeadless { return NO; }
+ - (BOOL)isRemovable { return NO; }
+@@ -15787,9 +15789,9 @@
+ // Report MTLFeatureProfileMac2 (10002) + vendor metadata so Apple's _MTLDevice
+ // MTLCompilerService XPC compiles live MSL -> AIR bitcode cleanly without m2v (#197).
+ - (uint64_t)featureProfile { return 10002; }
+-- (NSString *)productName { return @"Qualcomm Adreno 740"; }
++- (NSString *)productName { return @"Qualcomm Adreno 830"; }
+ - (NSString *)vendorName { return @"Qualcomm"; }
+-- (NSString *)familyName { return @"Adreno740"; }
++- (NSString *)familyName { return @"Adreno830"; }
+ - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+     return (featureSet >= 10000 && featureSet <= 10005);
+ }
+@@ -16017,7 +16019,7 @@
+ 
+ - (NSUInteger)gpuCoreCount {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return (st && st->_devInfo.gpu_core_count) ? st->_devInfo.gpu_core_count : 8;
++    return st ? st->_devInfo.gpu_core_count : 0;
+ }
+ - (uint64_t)recommendedMaxWorkingSetSize {
+     return (NSProcessInfo.processInfo.physicalMemory / 3) * 2;
+@@ -17923,7 +17925,7 @@
+     if (!fn->_ir3Bytecode || fn->_ir3Bytecode.length == 0) {
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                   @"compute function has no compiled A740 IR3 bytecode");
++                                   @"compute function has no compiled IR3 bytecode");
+         }
+         return nil;
+     }
+@@ -17966,7 +17968,7 @@
+         CC_SHA256_Final(specHash, &ctx);
+     }
+     uint8_t cacheDigest[16]{};
+-    const uint64_t featureBits = 0x43050a01ULL | (1ULL << 32); // A740 + bindless desc_set=0
++    const uint64_t featureBits = st->_devInfo.chip_id | (1ULL << 32); // bindless desc_set=0
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, fn->_bitCodeHash, fn->_fcHash,
+@@ -18253,7 +18255,7 @@
+         !fsFn->_ir3Bytecode || fsFn->_ir3Bytecode.length == 0) {
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                   @"render pipeline vertex or fragment function lacks compiled A740 IR3 bytecode");
++                                   @"render pipeline vertex or fragment function lacks compiled IR3 bytecode");
+         }
+         return nil;
+     }
+@@ -18542,13 +18544,13 @@
+                         sampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                   @"MSAA rasterSampleCount only supports 1, 2, or 4 on Adreno 740");
++                                   @"MSAA rasterSampleCount only supports 1, 2, or 4");
+         }
+         return nil;
+     }
+     uint8_t cacheDigest[16]{};
+     const uint64_t featureBits =
+-        0x43050a01ULL | (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL);
++        st->_devInfo.chip_id | (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL);
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,

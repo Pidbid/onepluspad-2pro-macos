@@ -1,0 +1,719 @@
+SPDX-License-Identifier: MIT
+Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs.
+
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -1,4 +1,4 @@
+-//! XNU `AGXAccelerator` `0x4147` tunnel transport + macOS IOKit FFI + testable Mock transport.
++//! Direct Sm8750Gpu client on AGXAccelerator, using the Erhai v2 method numbers.
+ 
+ use std::collections::BTreeMap;
+ use std::mem::size_of;
+@@ -43,8 +43,7 @@
+ }
+ 
+ pub trait XnuAdrenoTransport: Send {
+-    /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
+-    /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
++    /// Exchanges an exact-size NativeAdrenoABI record.
+     fn call_tunnel(
+         &mut self,
+         abi_method: u32,
+@@ -70,15 +69,8 @@
+ // ============================================================================
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+ pub mod iokit {
+-    use core::ptr::{read_volatile, write_volatile};
+-    use core::sync::atomic::{fence, Ordering};
+-    use std::time::Duration;
+-
+     use super::*;
+-    use crate::abi::{
+-        as_bytes, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+-        NATIVE_ADRENO_TUNNEL_MAGIC,
+-    };
++    use crate::abi::{as_bytes, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE};
+ 
+     pub type KernReturn = i32;
+     pub type IoReturn = i32;
+@@ -89,11 +81,12 @@
+     pub type MachVmSize = u64;
+ 
+     const KERN_SUCCESS: KernReturn = 0;
+-    const K_IO_MAP_ANYWHERE: u32 = 1;
++    // IOMapTypes.h: kIOMapAnywhere | kIOMapWriteCombineCache.
++    const OWNED_MAP_OPTIONS: u32 = 1 | (4 << 8);
+ 
+     #[link(name = "IOKit", kind = "framework")]
+     unsafe extern "C" {
+-        fn mach_task_self() -> MachPort;
++        static mach_task_self_: MachPort;
+         fn IOServiceOpen(
+             service: IoService,
+             owning_task: MachPort,
+@@ -125,305 +118,73 @@
+         ) -> KernReturn;
+     }
+ 
+-    enum TransportChannel {
+-        Tunnel { selector: u32 },
+-        Mailbox { base: *mut u32, seq: u32, poisoned: bool },
+-    }
+-
+     pub struct IoKitAdrenoTransport {
+         connect: IoConnect,
+-        channel: TransportChannel,
+-    }
+-
+-    // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
+-    unsafe impl Send for IoKitAdrenoTransport {}
+-
+-    /// Executes `NativeAdrenoMethodWaitFence` directly on a `Tunnel`-mode IOKit connection
+-    /// without requiring mutable access to the owning transport, matching `NativeAdrenoPublish.cpp:847`
+-    /// where `WAIT_FENCE` sleeps outside the kernel lock so other threads are never starved.
+-    pub fn wait_fence_tunnel_raw(
+-        connect: IoConnect,
+-        selector: u32,
+-        fence_value: u64,
+-        timeout_ns: u64,
+-    ) -> Result<(), XnuAdrenoError> {
+-        let req = NativeAdrenoAbiWaitFence {
+-            fence: fence_value,
+-            timeout_ns,
++    }
++
++    fn call(connect: IoConnect, method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++        if !(method::QUERY..=method::BO_IMPORT).contains(&method) {
++            return Err(XnuAdrenoError::UnsupportedMethod(method));
++        }
++        let mut bytes = output.len();
++        let (out, len) = if output.is_empty() {
++            (core::ptr::null_mut(), core::ptr::null_mut())
++        } else {
++            (output.as_mut_ptr(), &mut bytes as *mut usize)
+         };
+-        let req_bytes = as_bytes(&req);
+-        let mut buf = [0u8; 8 + core::mem::size_of::<NativeAdrenoAbiWaitFence>()];
+-        buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-        buf[4..8].copy_from_slice(&method::WAIT_FENCE.to_le_bytes());
+-        buf[8..8 + req_bytes.len()].copy_from_slice(req_bytes);
+-        let kr: IoReturn = unsafe {
+-            IOConnectCallStructMethod(
+-                connect,
+-                selector,
+-                buf.as_ptr(),
+-                buf.len(),
+-                core::ptr::null_mut(),
+-                core::ptr::null_mut(),
+-            )
+-        };
+-        if kr != KERN_SUCCESS {
+-            return Err(XnuAdrenoError::IoKitError {
+-                method: method::WAIT_FENCE,
+-                status: kr,
+-            });
+-        }
+-        Ok(())
++        let src = if input.is_empty() { core::ptr::null() } else { input.as_ptr() };
++        // 0023-turnip-darwin-native-a830.patch: drain WC writes before the kernel kick.
++        #[cfg(target_arch = "aarch64")]
++        if method == method::SUBMIT {
++            unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
++        }
++        let status = unsafe { IOConnectCallStructMethod(connect, method, src, input.len(), out, len) };
++        if status != KERN_SUCCESS {
++            return Err(XnuAdrenoError::IoKitError { method, status });
++        }
++        if bytes != output.len() {
++            return Err(XnuAdrenoError::AbiMismatch("wrong NativeAdrenoABI reply size"));
++        }
++        if method == method::GET_DEVICE_INFO {
++            let mut info = NativeAdrenoAbiDeviceInfo::default();
++            let dst = crate::abi::as_bytes_mut(&mut info);
++            if dst.len() != bytes { return Err(XnuAdrenoError::AbiMismatch("invalid DeviceInfo")); }
++            dst.copy_from_slice(output);
++            if info.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++                return Err(XnuAdrenoError::UnsupportedChip(info.chip_id));
++            }
++        }
++        Ok(bytes)
++    }
++
++    pub fn wait_fence_raw(connect: IoConnect, fence: u64, timeout_ns: u64) -> Result<(), XnuAdrenoError> {
++        // NativeAdrenoPublish.cpp:1030 converts by adding 999 before division.
++        let req = NativeAdrenoAbiWaitFence { fence, timeout_ns: timeout_ns.min(u64::MAX - 999) };
++        call(connect, method::WAIT_FENCE, as_bytes(&req), &mut []).map(|_| ())
+     }
+ 
+     impl IoKitAdrenoTransport {
+-        /// Opens an `AGXAccelerator` user client with open type `0x4147` (`'AG'`),
+-        /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
+-        /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
+-        pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
+-            if accelerator_service == 0 {
+-                return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
+-            }
+-            let mut connect: IoConnect = 0;
+-            let kr = unsafe {
+-                IOServiceOpen(
+-                    accelerator_service,
+-                    mach_task_self(),
+-                    NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+-                    &mut connect,
+-                )
+-            };
+-            if kr != KERN_SUCCESS || connect == 0 {
+-                return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
+-            }
+-
+-            let mut probe_hdr = [0u8; 8];
+-            probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-            probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
+-
+-            let mut last_kr: IoReturn = -1;
+-            if let Some(selector) = discover_tunnel_selector(|s| {
+-                let st = unsafe {
+-                    IOConnectCallStructMethod(
+-                        connect,
+-                        s,
+-                        probe_hdr.as_ptr(),
+-                        probe_hdr.len(),
+-                        core::ptr::null_mut(),
+-                        core::ptr::null_mut(),
+-                    )
+-                };
+-                last_kr = st;
+-                st
+-            }) {
+-                return Ok(Self {
+-                    connect,
+-                    channel: TransportChannel::Tunnel { selector },
+-                });
+-            }
+-
+-            // No selector in 0..256 admitted by sandbox: try `0xC0DE` mailbox fallback
+-            // (`NativeAdrenoUserTest.h:83-88`).
+-            let mut addr: MachVmAddress = 0;
+-            let mut length: MachVmSize = 0;
+-            let mkr = unsafe {
+-                IOConnectMapMemory64(
+-                    connect,
+-                    NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+-                    mach_task_self(),
+-                    &mut addr,
+-                    &mut length,
+-                    K_IO_MAP_ANYWHERE,
+-                )
+-            };
+-            if mkr == KERN_SUCCESS && addr != 0 && length >= 4096 {
+-                let base = addr as *mut u32;
+-                let magic = unsafe { read_volatile(base) };
+-                if magic == NATIVE_ADRENO_MAILBOX_MAGIC {
+-                    return Ok(Self {
+-                        connect,
+-                        channel: TransportChannel::Mailbox {
+-                            base,
+-                            seq: 0,
+-                            poisoned: false,
+-                        },
+-                    });
+-                }
+-                unsafe {
+-                    let _ = IOConnectUnmapMemory64(
+-                        connect,
+-                        NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+-                        mach_task_self(),
+-                        addr,
+-                    );
+-                }
+-            }
+-
+-            unsafe {
+-                let _ = IOServiceClose(connect);
+-            }
+-            Err(XnuAdrenoError::IoKitError {
+-                method: NATIVE_ADRENO_PROBE_METHOD,
+-                status: if mkr != KERN_SUCCESS { mkr } else { last_kr },
+-            })
+-        }
+-
+-        pub const fn raw_connect(&self) -> IoConnect {
+-            self.connect
+-        }
+-
+-        /// Returns `(connect, selector)` if running over direct sandbox-admitted tunnel
+-        /// (allowing lock-free `WAIT_FENCE`), or `None` if using the single-page `0xC0DE` mailbox.
+-        pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
+-            match self.channel {
+-                TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
+-                TransportChannel::Mailbox { .. } => None,
+-            }
+-        }
+-
+-        pub const fn is_mailbox(&self) -> bool {
+-            matches!(self.channel, TransportChannel::Mailbox { .. })
+-        }
+-
+-        fn call_mailbox(
+-            base: *mut u32,
+-            seq_slot: &mut u32,
+-            poisoned: &mut bool,
+-            abi_method: u32,
+-            input: &[u8],
+-            output: &mut [u8],
+-        ) -> Result<usize, XnuAdrenoError> {
+-            // P1-2: Once a mailbox RPC times out, nativeAdrenoMailboxPoller may still complete
+-            // the stale request asynchronously and overwrite the shared page. Poison the channel
+-            // permanently so subsequent RPCs never read torn or mismatched replies.
+-            if *poisoned {
+-                return Err(XnuAdrenoError::IoKitError {
+-                    method: abi_method,
+-                    status: -2,
+-                });
+-            }
+-            if input.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
+-                || output.len() > NATIVE_ADRENO_MAILBOX_MAX_BYTES
+-            {
+-                return Err(XnuAdrenoError::InvalidArgument(
+-                    "mailbox payload exceeds 0x700 bytes",
+-                ));
+-            }
+-            unsafe {
+-                if !input.is_empty() {
+-                    let in_dst = base.add(0x10).cast::<u8>();
+-                    core::ptr::copy_nonoverlapping(input.as_ptr(), in_dst, input.len());
+-                }
+-                write_volatile(base.add(3), abi_method);
+-                write_volatile(base.add(5), input.len() as u32);
+-                write_volatile(base.add(6), output.len() as u32);
+-                fence(Ordering::SeqCst);
+-                let next_seq = seq_slot.wrapping_add(1);
+-                *seq_slot = if next_seq == 0 { 1 } else { next_seq };
+-                let seq = *seq_slot;
+-                write_volatile(base.add(1), seq);
+-                fence(Ordering::SeqCst);
+-
+-                let mut done = false;
+-                for _ in 0..6000 {
+-                    if read_volatile(base.add(2)) == seq {
+-                        done = true;
+-                        break;
+-                    }
+-                    std::thread::sleep(Duration::from_micros(500));
+-                }
+-                if !done {
+-                    *poisoned = true;
+-                    return Err(XnuAdrenoError::IoKitError {
+-                        method: abi_method,
+-                        status: -2,
+-                    });
+-                }
+-                fence(Ordering::SeqCst);
+-                let status = read_volatile(base.add(4)) as i32;
+-                if status != 0 {
+-                    return Err(XnuAdrenoError::IoKitError {
+-                        method: abi_method,
+-                        status,
+-                    });
+-                }
+-                if !output.is_empty() {
+-                    let out_src = base.add(0x200).cast::<u8>();
+-                    core::ptr::copy_nonoverlapping(out_src, output.as_mut_ptr(), output.len());
+-                }
+-            }
+-            Ok(output.len())
+-        }
++        pub fn open(service: IoService) -> Result<Self, XnuAdrenoError> {
++            let mut connect = 0;
++            let status = unsafe { IOServiceOpen(service, mach_task_self_, NATIVE_ADRENO_PLUGIN_OPEN_TYPE, &mut connect) };
++            if status != KERN_SUCCESS || connect == 0 {
++                return Err(XnuAdrenoError::IoKitError { method: 0, status });
++            }
++            Ok(Self { connect })
++        }
++
++        pub fn raw_connect(&self) -> IoConnect { self.connect }
+     }
+ 
+     impl Drop for IoKitAdrenoTransport {
+         fn drop(&mut self) {
+-            if self.connect != 0 {
+-                if let TransportChannel::Mailbox { base, .. } = self.channel {
+-                    if !base.is_null() {
+-                        unsafe {
+-                            let _ = IOConnectUnmapMemory64(
+-                                self.connect,
+-                                NATIVE_ADRENO_MAILBOX_MEMORY_TYPE,
+-                                mach_task_self(),
+-                                base as MachVmAddress,
+-                            );
+-                        }
+-                    }
+-                }
+-                unsafe {
+-                    let _ = IOServiceClose(self.connect);
+-                }
+-                self.connect = 0;
+-            }
++            unsafe { IOServiceClose(self.connect); }
+         }
+     }
+ 
+     impl XnuAdrenoTransport for IoKitAdrenoTransport {
+-        fn supports_submit(&self) -> bool {
+-            !self.is_mailbox()
+-        }
+-
+-        fn call_tunnel(
+-            &mut self,
+-            abi_method: u32,
+-            input: &[u8],
+-            output: &mut [u8],
+-        ) -> Result<usize, XnuAdrenoError> {
+-            match &mut self.channel {
+-                TransportChannel::Mailbox { base, seq, poisoned } => {
+-                    Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
+-                }
+-                TransportChannel::Tunnel { selector } => {
+-                    let mut buf = Vec::with_capacity(8 + input.len());
+-                    buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-                    buf.extend_from_slice(&abi_method.to_le_bytes());
+-                    buf.extend_from_slice(input);
+-
+-                    let mut out_len = output.len();
+-                    let (out_ptr, out_len_ptr) = if out_len == 0 {
+-                        (core::ptr::null_mut(), core::ptr::null_mut())
+-                    } else {
+-                        (output.as_mut_ptr(), &mut out_len as *mut usize)
+-                    };
+-                    let kr: IoReturn = unsafe {
+-                        IOConnectCallStructMethod(
+-                            self.connect,
+-                            *selector,
+-                            buf.as_ptr(),
+-                            buf.len(),
+-                            out_ptr,
+-                            out_len_ptr,
+-                        )
+-                    };
+-                    if kr != KERN_SUCCESS {
+-                        return Err(XnuAdrenoError::IoKitError {
+-                            method: abi_method,
+-                            status: kr,
+-                        });
+-                    }
+-                    Ok(out_len)
+-                }
+-            }
++        fn call_tunnel(&mut self, method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++            call(self.connect, method, input, output)
+         }
+ 
+         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+@@ -433,10 +194,10 @@
+                 IOConnectMapMemory64(
+                     self.connect,
+                     token,
+-                    mach_task_self(),
++                    mach_task_self_,
+                     &mut addr,
+                     &mut size,
+-                    K_IO_MAP_ANYWHERE,
++                    OWNED_MAP_OPTIONS,
+                 )
+             };
+             if kr != KERN_SUCCESS || addr == 0 || size == 0 {
+@@ -450,7 +211,7 @@
+ 
+         fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
+             let kr = unsafe {
+-                IOConnectUnmapMemory64(self.connect, token, mach_task_self(), addr as MachVmAddress)
++                IOConnectUnmapMemory64(self.connect, token, mach_task_self_, addr as MachVmAddress)
+             };
+             if kr != KERN_SUCCESS {
+                 return Err(XnuAdrenoError::IoKitError {
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -294,8 +294,16 @@
+ 
+         let mut dev_info = NativeAdrenoAbiDeviceInfo::default();
+         transport.call_tunnel(method::GET_DEVICE_INFO, &[], as_bytes_mut(&mut dev_info))?;
+-        if dev_info.chip_id != ADRENO740_CHIP_ID {
++        if dev_info.chip_id != ADRENO740_CHIP_ID && dev_info.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
+             return Err(XnuAdrenoError::UnsupportedChip(dev_info.chip_id));
++        }
++        if dev_info.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++            if dev_info.flags & abi::device_flags::CLIENT_IOVA == 0 || dev_info.va_start == 0 ||
++                (dev_info.va_start | dev_info.va_size) % u64::from(native_metal_schema::ADRENO830_PAGE_BYTES) != 0 {
++                return Err(XnuAdrenoError::AbiMismatch("invalid Sm8750Gpu client window"));
++            }
++            // NativeAdrenoABI.h: bit 4 is GPU-private eligibility, not memory pressure.
++            params.flags &= params_flags::HOST_IMPORT;
+         }
+ 
+         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
+@@ -362,6 +370,9 @@
+     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
+         let mut p = NativeAdrenoAbiParams::default();
+         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
++        if self.dev_info.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++            p.flags &= params_flags::HOST_IMPORT;
++        }
+         self.params = p;
+         let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
+         if pressure {
+@@ -1094,7 +1105,11 @@
+         if !align.is_power_of_two() {
+             return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
+         }
+-        let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
++        let aligned_sz = req.size_bytes.max(1).checked_add(page_sz - 1)
++            .ok_or(XnuAdrenoError::VaSpaceExhausted)? & !(page_sz - 1);
++        if aligned_sz > self.params.max_bo_bytes || aligned_sz > self.dev_info.va_size {
++            return Err(XnuAdrenoError::VaSpaceExhausted);
++        }
+ 
+         let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
+             if let Some(host_addr) = req.external_handle {
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -1174,7 +1174,7 @@
+     /// Computes deterministic 128-bit digest across all 10 required dimensions.
+     /// Contract 7: missing linked functions ALWAYS error — never silently stubbed!
+     pub fn compute_digest(&self) -> Result<PipelineCacheDigest, PipelineKeyError> {
+-        if self.chip_id != ADRENO740_CHIP_ID {
++        if self.chip_id != ADRENO740_CHIP_ID && self.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
+             return Err(PipelineKeyError::WrongChipId(self.chip_id));
+         }
+         if self.compiler_rev.is_empty() {
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -25,7 +25,7 @@
+     IndexType, LoadAction, NmFenceToken, NmFsPrefetchCmd, NmFsPrefetchPayload, NmGpuAddress,
+     NmIbSegmentDesc, NmRenderPipelineExt2Payload, NmRenderPipelineLinkageExtPayload,
+     NmResourceDescriptor, NmResourceToken, NmVisibilityContract, PixelFormat, PrimitiveType,
+-    RenderMode, ResourceKind, StoreAction, VertexFormat, ADRENO740_CHIP_ID, ADRENO740_GMEM_BYTES,
++    RenderMode, ResourceKind, StoreAction, VertexFormat,
+ };
+ 
+ const MAX_BINDLESS_REFS: u32 = 4096;
+@@ -52,8 +52,7 @@
+ #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
+ 
+-// Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
+-// `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
++// Shared C ABI for the A830 emitter linked into NativeAdrenoMetal.bundle.
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+ #[repr(C)]
+ struct NmPm4EmitConfig {
+@@ -85,14 +84,14 @@
+ 
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+ unsafe extern "C" {
+-    fn nm_pm4_a740_emit_batch_inprocess(
++    fn nm_pm4_a830_emit_batch_inprocess(
+         batch_bytes: *const u8,
+         batch_len: usize,
+         expected_as_generation: u64,
+         config: *const NmPm4EmitConfig,
+         out_result: *mut NmPm4SegmentedResult,
+     ) -> i32;
+-    fn nm_pm4_a740_result_free(result: *mut NmPm4SegmentedResult);
++    fn nm_pm4_a830_result_free(result: *mut NmPm4SegmentedResult);
+ }
+ 
+ pub const NM_V2_OK: i32 = 0;
+@@ -485,9 +484,12 @@
+         let params = g.backend.params();
+         unsafe {
+             *out_info = NmV2DeviceInfo {
+-                chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
+-                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
+-                gpu_core_count: 8,
++                chip_id: di.chip_id,
++                gmem_bytes: di.gmem_bytes,
++                // Mesa freedreno_dev_info.h:76-80 aliases SP and CCU counts.
++                gpu_core_count: if di.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++                    native_metal_schema::ADRENO830_NUM_CCU
++                } else { 8 },
+                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
+                 va_start: di.va_start,
+                 va_size: di.va_size,
+@@ -3404,7 +3406,7 @@
+             Vec::new()
+         };
+         let key = PipelineCacheKeyInput {
+-            chip_id: ADRENO740_CHIP_ID,
++            chip_id: native_metal_schema::ADRENO830_CHIP_ID_KGSL,
+             compiler_rev: rev_str.to_string(),
+             shader_abi,
+             shader_content_hash: sh,
+@@ -4590,7 +4592,7 @@
+     Ok(slices)
+ }
+ 
+-/// Freezes the planned batch -> validates -> runs C++ `pm4-a740` emitter -> flushes required
++/// Freezes the planned batch -> validates -> runs C++ `pm4-a830` emitter -> flushes required
+ /// host-import caches -> submits segmented IBs to XNU `AGXAccelerator` -> returns fence value!
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_commit(
+@@ -4718,7 +4720,7 @@
+             }
+         };
+ 
+-        // Emit A740 PM4 IB segments via C++ `pm4-a740` on macOS (or NOP IB in Linux host CI mock).
++        // Emit the A830 instruction stream before acquiring a kernel fence.
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+         let fence = {
+             let cfg = NmPm4EmitConfig {
+@@ -4745,7 +4747,7 @@
+                 _pad4: 0,
+             };
+             let rc = unsafe {
+-                nm_pm4_a740_emit_batch_inprocess(
++                nm_pm4_a830_emit_batch_inprocess(
+                     frozen.batch_bytes.as_ptr(),
+                     frozen.batch_bytes.len(),
+                     as_gen,
+@@ -4755,7 +4757,7 @@
+             };
+             if rc != 0 {
+                 g.last_error = format!(
+-                    "nm_pm4_a740_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
++                    "nm_pm4_a830_emit_batch_inprocess status={} batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                     rc,
+                     frozen.batch_bytes.len(),
+                     frozen.command_count,
+@@ -4777,7 +4779,7 @@
+                     let sc = seg_res.segment_count;
+                     let wc = seg_res.word_count;
+                     unsafe {
+-                        nm_pm4_a740_result_free(&mut seg_res);
++                        nm_pm4_a830_result_free(&mut seg_res);
+                     }
+                     g.last_error = format!("pm4 emitter returned null ptrs segs={} words={}", sc, wc);
+                     return NM_V2_ERR_EMIT;
+@@ -4794,7 +4796,7 @@
+                     let sc = seg_res.segment_count;
+                     let wc = seg_res.word_count;
+                     unsafe {
+-                        nm_pm4_a740_result_free(&mut seg_res);
++                        nm_pm4_a830_result_free(&mut seg_res);
+                     }
+                     g.last_error = format!("pm4 emitter invalid segment slice segs={} words={}", sc, wc);
+                     return NM_V2_ERR_EMIT;
+@@ -4807,7 +4809,7 @@
+                 }
+             };
+             unsafe {
+-                nm_pm4_a740_result_free(&mut seg_res);
++                nm_pm4_a830_result_free(&mut seg_res);
+             }
+             match submit_res {
+                 Ok(f) => f,
+@@ -4889,7 +4891,7 @@
+         }
+         let d = unsafe { &*dev };
+ 
+-        // On macOS Tunnel mode, sleep inside kernel WAIT_FENCE WITHOUT holding `d.inner`
++        // Sleep inside the direct kernel WAIT_FENCE without holding `d.inner`
+         // so background completion threads never starve main-thread alloc/commit calls (#179.4).
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+         {
+@@ -4898,16 +4900,15 @@
+                     return NM_V2_ERR_FAULT;
+                 };
+                 (
+-                    g.backend.transport().wait_fence_handle(),
++                    g.backend.transport().raw_connect(),
+                     g.backend.queue_id() as u32,
+                     g.backend.address_space_generation(),
+                 )
+             };
+-            let (tunnel_handle, queue_id, as_gen) = wait_info;
+-            if let Some((connect, selector)) = tunnel_handle {
+-                match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
++            let (connect, queue_id, as_gen) = wait_info;
++            {
++                match backend_xnu_adreno::transport::iokit::wait_fence_raw(
+                     connect,
+-                    selector,
+                     fence_value,
+                     timeout_ns,
+                 ) {
+@@ -4927,7 +4928,7 @@
+                 let Ok(mut g) = d.inner.lock() else {
+                     return NM_V2_ERR_FAULT;
+                 };
+-                // `wait_fence_tunnel_raw` already succeeded (kernel confirmed `fence_value` completed!).
++                // The kernel confirmed that `fence_value` completed.
+                 // Retire completed fences BEFORE returning a newly observed `poll_status()` fault/suspend
+                 // so completed fence leases & `pending_ex_roots` are never stranded across generation bumps.
+                 let poll_err = g.backend.poll_status().is_err();
+@@ -4945,56 +4946,6 @@
+                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+                 return NM_V2_OK;
+-            }
+-            // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,
+-            // releasing `d.inner` between slices and returning distinct `NM_V2_ERR_TIMEOUT`.
+-            let start = std::time::Instant::now();
+-            let deadline = std::time::Duration::from_nanos(timeout_ns);
+-            loop {
+-                let Ok(mut g) = d.inner.lock() else {
+-                    return NM_V2_ERR_FAULT;
+-                };
+-                let fence = NmFenceToken::new(
+-                    BackendKind::XnuAdreno as u32,
+-                    g.backend.queue_id() as u32,
+-                    g.backend.address_space_generation(),
+-                    fence_value,
+-                );
+-                let remaining = deadline.saturating_sub(start.elapsed());
+-                let slice_ns = (remaining.as_nanos().min(2_000_000)) as u64;
+-                match g.backend.wait(fence, slice_ns) {
+-                    Ok(_) => {
+-                        g.retire_completed_fences_up_to(fence_value, fence);
+-                        g.last_completed_fence = g.last_completed_fence.max(fence.value);
+-                        g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+-                        g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+-                        return NM_V2_OK;
+-                    }
+-                    Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+-                        if status == K_IORETURN_TIMEOUT =>
+-                    {
+-                        let rem = deadline.saturating_sub(start.elapsed());
+-                        if rem.is_zero() {
+-                            return NM_V2_ERR_TIMEOUT;
+-                        }
+-                        drop(g);
+-                        std::thread::sleep(rem.min(std::time::Duration::from_micros(500)));
+-                    }
+-                    Err(
+-                        backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+-                        | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. },
+-                    ) => {
+-                        // `backend.wait()` only returns GpuFault/GpuSuspended AFTER kernel WAIT_FENCE
+-                        // succeeded and subsequent poll_status() observed the fault/suspend.
+-                        g.retire_completed_fences_up_to(fence_value, fence);
+-                        g.last_completed_fence = g.last_completed_fence.max(fence.value);
+-                        return NM_V2_ERR_FAULT;
+-                    }
+-                    Err(_) => {
+-                        let _ = g.backend.poll_status();
+-                        return NM_V2_ERR_FAULT;
+-                    }
+-                }
+             }
+         }
+ 
+@@ -5123,7 +5074,7 @@
+ 
+         let mut info = NmV2DeviceInfo::default();
+         assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+-        assert_eq!(info.chip_id, ADRENO740_CHIP_ID);
++        assert_eq!(info.chip_id, native_metal_schema::ADRENO740_CHIP_ID);
+         assert_eq!(info.gpu_core_count, 8);
+ 
+         let mut buf = NmV2ResourceInfo::default();

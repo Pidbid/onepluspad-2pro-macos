@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+use backend_xnu_adreno::{abi::*, transport::{MockXnuTransport, XnuAdrenoTransport}, XnuAdrenoBackend, XnuAdrenoError};
+use metal_plan::{GpuBackendPrimitives, ResourceAllocRequest, ResourceRegistry};
+use native_metal_schema::{ADRENO830_CHIP_ID_KGSL, CoherencyMode, ImageLayout, ResourceKind};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Client {
+    wire: MockXnuTransport,
+    calls: Arc<Mutex<Vec<u32>>>,
+    info: NativeAdrenoAbiDeviceInfo,
+}
+
+impl Client {
+    fn new() -> Self {
+        let mut c = Self::default();
+        c.wire.params_flags = params_flags::HOST_IMPORT | 4; // NativeAdrenoParamsGpuPrivate
+        c.info = NativeAdrenoAbiDeviceInfo {
+            chip_id: ADRENO830_CHIP_ID_KGSL, flags: device_flags::CLIENT_IOVA,
+            va_start: 1 << 35, va_size: 8192, ..Default::default()
+        };
+        c
+    }
+}
+
+impl XnuAdrenoTransport for Client {
+    fn call_tunnel(&mut self, op: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
+        self.calls.lock().unwrap().push(op);
+        if op == method::GET_DEVICE_INFO {
+            output.copy_from_slice(as_bytes(&self.info));
+            return Ok(output.len());
+        }
+        self.wire.call_tunnel(op, input, output)
+    }
+    fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        self.wire.map_cpu_view(token)
+    }
+    fn unmap_cpu_view(&mut self, token: u32, ptr: *mut u8) -> Result<(), XnuAdrenoError> {
+        self.wire.unmap_cpu_view(token, ptr)
+    }
+}
+
+#[test]
+fn distinct_owned_and_imported_buffers_use_the_connection_window() {
+    let c = Client::new();
+    let calls = c.calls.clone();
+    let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+    assert!(!gpu.has_memory_pressure().unwrap());
+    assert!(!gpu.owned_is_coherent());
+    let req = ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16, size_bytes: 4096, align_bytes: 4096,
+        layout: ImageLayout::Linear as u16, pixel_format: 0, width: 4096, height: 1, stride_bytes: 4096,
+        visibility: ResourceRegistry::default_visibility_for(CoherencyMode::NonCoherent, false),
+        external_handle: None,
+    };
+    let first = gpu.allocate_or_import(&req).unwrap();
+    assert_eq!(first.gpu_addr.va, 1 << 35);
+    gpu.write_bo(first.token, 4092, b"Gen8").unwrap();
+    assert_eq!(gpu.read_bo(first.token, 4092, 4).unwrap(), b"Gen8");
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut page = Page([0; 4096]);
+    let second = gpu.allocate_or_import(&ResourceAllocRequest {
+        kind: ResourceKind::ExternalIoSurface as u16,
+        external_handle: Some(page.0.as_mut_ptr() as u64), ..req
+    }).unwrap();
+    assert_eq!(second.gpu_addr.va, first.gpu_addr.va + 4096);
+    assert!(gpu.bo_is_imported(second.token));
+    assert!(gpu.allocate_or_import(&req).is_err());
+    gpu.free_bo(second.token).unwrap();
+    gpu.free_bo(first.token).unwrap();
+    assert_eq!(gpu.free_iova_bytes(), 8192);
+    assert_eq!(gpu.transport().wire.live_bo_count(), 0);
+    drop(gpu);
+    assert_eq!(calls.lock().unwrap().last(), Some(&method::CLOSE_QUEUE));
+}
+
+#[test]
+fn reject_incompatible_device_before_queue_creation() {
+    for (chip, start, size, flags) in [(0, 4096, 4096, 1), (ADRENO830_CHIP_ID_KGSL, 0, 4096, 1),
+        (ADRENO830_CHIP_ID_KGSL, 4096, 4096, 0), (ADRENO830_CHIP_ID_KGSL, 4096, 4095, 1),
+        (ADRENO830_CHIP_ID_KGSL, u64::MAX - 4095, 4096, 1)] {
+        let mut c = Client::new();
+        let calls = c.calls.clone();
+        c.info.chip_id = chip;
+        c.info.va_start = start;
+        c.info.va_size = size;
+        c.info.flags = flags;
+        assert!(XnuAdrenoBackend::new(c, 1).is_err());
+        assert!(!calls.lock().unwrap().contains(&method::CREATE_QUEUE));
+    }
+}
+
+#[test]
+fn failed_status_after_open_releases_queue_once() {
+    let mut c = Client::new();
+    let calls = c.calls.clone();
+    c.wire.fail_method = Some(method::GET_STATUS);
+    assert!(XnuAdrenoBackend::new(c, 1).is_err());
+    assert_eq!(*calls.lock().unwrap(), [method::QUERY, method::GET_DEVICE_INFO,
+        method::CREATE_QUEUE, method::GET_STATUS, method::CLOSE_QUEUE]);
+}
