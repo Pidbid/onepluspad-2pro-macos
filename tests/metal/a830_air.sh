@@ -22,7 +22,9 @@ for arch in "$host" arm64e; do
 done
 export MESA_SHADER_CACHE_DIR="$out/cache"
 disasm="$out/$host/src/freedreno/isa/ir3-disasm"
-if "$out/$host/verify" "$out/runtime_examples.air" absent_entry "$out/absent.ir3"; then exit 1; fi
+status=0
+"$out/$host/verify" "$out/runtime_examples.air" absent_entry "$out/absent.ir3" || status=$?
+test "$status" -eq 3
 test ! -e "$out/absent.ir3"
 for entry in scale_and_offset colored_vertex colored_fragment; do
     code="$out/$entry.ir3"
@@ -32,6 +34,8 @@ for entry in scale_and_offset colored_vertex colored_fragment; do
     grep -Eq '[[:space:])]end$' "$code.txt"
     if grep -Ei 'unknown|invalid|\?\?\?' "$code.txt"; then exit 1; fi
 done
+# The pinned vertex program has a padded binary, unlike the compute and fragment cases.
+test "$(wc -c < "$out/colored_vertex.ir3.bin")" -gt "$(wc -c < "$out/colored_vertex.ir3")"
 for op in 'ldib\..*base0 .*, 0$' 'ldc\..*, 2$' 'mad\.f32 ' 'stib\..*base0 .*, 1$'; do
     grep -E "$op" "$out/scale_and_offset.ir3.txt"
 done
