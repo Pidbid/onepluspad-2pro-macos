@@ -28,6 +28,14 @@ pm4="$OUT/native-metal/cpp/pm4-a830"
         "$pm4/src/pm4_a830.cpp"
     echo '}'
 } > "$OUT/a830-blit.cpp"
-clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$OUT/native-metal/schema/include" -I"$pm4/include" -I"$OUT/native-metal/$regs" \
-    tools/erhai-a830-fill.cpp "$OUT/a830-blit.cpp" -o "$OUT/erhai-a830-fill"
+gpu=drivers/soc/gpu/Sm8750Gpu
+common=(-std=c++20 -Wall -Wextra -Werror -Itools -I"$gpu/adreno830" -I"$gpu/board"
+        -I"$OUT/native-metal/schema/include" -I"$pm4/include" -I"$OUT/native-metal/$regs"
+        tools/erhai-a830-fill.cpp "$OUT/a830-blit.cpp")
+clang++ "${common[@]}" -fsanitize=address,undefined -fno-sanitize-recover=all \
+    tools/erhai-a830-dump.cpp -o "$OUT/erhai-a830-fill"
+if [[ $(uname -s) == Darwin ]]; then
+    # Match the tablet tools' deployment target (build-support/utilities.py:106).
+    xcrun clang++ "${common[@]}" -target arm64e-apple-macos14.0 -O2 -framework IOKit -framework CoreFoundation \
+        tools/erhai-a830-map.cpp -o "$OUT/erhai-a830-map"
+fi
