@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build a separate arm64e test bundle; never touch the installed GPU plugin.
+# OUT must be a fresh directory, AIR the result of tools/erhai-build-air.py.
+set -euo pipefail
+: "${AIR:?}" "${OUT:?}"
+root=$(cd "$(dirname "$0")/.." && pwd)
+air=$(cd "$AIR" && pwd)
+source_dir="$root/userland/metal/Adreno830"
+bash "$root/tools/erhai-prepare-a830.sh" "$NATIVE_METAL_SOURCE" "$ELDEN_SOURCE"
+out=$(cd "$OUT" && pwd)
+src="$out/native-metal"
+cd "$src"
+for part in include src; do
+    diff -qr "$air/cpp/air-to-nir/$part" "cpp/air-to-nir/$part"
+done
+export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+export MACOSX_DEPLOYMENT_TARGET=26.0
+# Use native arm64e for both std and the bridge; the mixed arm64/PAC shim is not linked.
+triple=arm64e-apple-darwin
+RUSTC_BOOTSTRAP=1 RUSTFLAGS='-D warnings' cargo build --release --locked --target "$triple" \
+    -Zbuild-std=std,panic_unwind -p native-metal-v2-ffi
+flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include)
+objc=objc/NativeAdrenoMetalV2
+xcrun clang++ "${flags[@]}" -std=c++17 -fobjc-arc -fblocks -c "$objc/NativeAdrenoMetalV2.mm" -o "$out/frontend.o"
+flags+=(-std=c++20 -Wall -Wextra -Icpp/pm4-a830/include -Icpp/pm4-a740/include
+        -Icpp/pm4-a740/third_party/mesa-registers/generated -I"$root/drivers/soc/gpu/Sm8750Gpu/adreno830")
+objects=("$out/frontend.o")
+for unit in cpp/pm4-a830/src/{descriptors_a830,pm4_a830}.cpp "$source_dir"/Adreno830{Batch,Blit,Compute,Draw}.cpp; do
+    obj="$out/$(basename "${unit%.cpp}").o"
+    xcrun clang++ "${flags[@]}" -c "$unit" -o "$obj"
+    objects+=("$obj")
+done
+bundle="$out/NativeAdrenoMetal.bundle"
+mac="$bundle/Contents/MacOS"
+mkdir -p "$mac"
+cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
+plugin="$mac/NativeAdrenoMetal"
+xcrun clang++ -target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -bundle -Wl,-dead_strip \
+    -F"$SDKROOT/System/Library/PrivateFrameworks" "${objects[@]}" \
+    "${CARGO_TARGET_DIR:-target}/$triple/release/libnative_metal_v2_ffi.a" "$air/arm64e/libAdreno830Air.a" \
+    -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
+    -framework CoreFoundation -framework IOGPU -lobjc -lz -o "$plugin"
+xcrun lipo "$plugin" -verify_arch arm64e
+xcrun otool -L "$plugin" | tee "$out/linked.txt"
+if grep -Ei 'vulkan|turnip|libLLVM|metal2vulkan' "$out/linked.txt"; then exit 1; fi
+codesign --force --sign - --pagesize 4096 "$bundle"
+codesign --verify --strict "$bundle"
+shasum -a 256 "$plugin" | cut -d' ' -f1 > "$out/NativeAdrenoMetal.publish"
+xcrun clang++ -target arm64e-apple-macos26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
+    "$root/tools/erhai-a830-probe.mm" -framework Metal -framework Foundation -framework IOKit \
+    -o "$out/erhai-a830-probe"
+codesign --verify --strict "$out/erhai-a830-probe"

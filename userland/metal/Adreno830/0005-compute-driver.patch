@@ -1,0 +1,484 @@
+SPDX-License-Identifier: MIT
+Adreno 830 compute reflection for the locked NativeMetal and Elden sources.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(3) /* v3: SHA-256 auth + VS driver-param & clip-distance reflection fields */
++#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(4) /* v4: compute preamble driver UBO reflection */
+ #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+ #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+ 
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -407,6 +407,10 @@
+     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
+     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
+     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
++
++    /* Gen8 preamble driver UBO. Uses LP64 tail padding, preserving all v3 offsets. */
++    uint16_t            cs_driver_ubo_idx;
++    uint16_t            cs_driver_ubo_dwords; /* zero if no driver parameters are read */
+ } NmAirReflection;
+ 
+ typedef struct NmAirCompiledShader {
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -340,6 +340,8 @@
+     put_u32(b, r.vs_clip_dist0_regid);
+     put_u32(b, r.vs_clip_dist1_regid);
+     put_u32(b, r.vs_clip_mask);
++    put_u16(b, r.cs_driver_ubo_idx);
++    put_u16(b, r.cs_driver_ubo_dwords);
+ }
+ 
+ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
+@@ -391,7 +393,8 @@
+     ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
+          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
+          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
+-         rd.get_u32(r.vs_clip_mask);
++         rd.get_u32(r.vs_clip_mask) && rd.get_u16(r.cs_driver_ubo_idx) &&
++         rd.get_u16(r.cs_driver_ubo_dwords);
+     return ok;
+ }
+ 
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -391,7 +391,21 @@
+         // Leave cs_wgid_constid = 0xFC when unused (Mesa tu_shader.cc:2227) — never overwrite with dp_base!
+         refl.cs_local_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+         refl.cs_wgid_constid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
+-        if (cs && cs->num_driver_params > 0) {
++        if (cs && compiler->info->props.load_shader_consts_via_preamble) {
++            // IR3 lowers dynamic grid and subgroup parameters to a bindful UBO,
++            // not c[] slots or SP_CS_WIE hardware register IDs.
++            if (cs->driver_params_ubo.size) {
++                if (cs->driver_params_ubo.idx < 0 || cs->driver_params_ubo.idx >= 16 ||
++                    cs->driver_params_ubo.size > 16) {
++                    ir3_shader_destroy(shader);
++                    res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++                    res.error_detail = "compute driver UBO exceeds the dispatch layout";
++                    return res;
++                }
++                refl.cs_driver_ubo_idx = cs->driver_params_ubo.idx;
++                refl.cs_driver_ubo_dwords = cs->driver_params_ubo.size;
++            }
++        } else if (cs && cs->num_driver_params > 0) {
+             const uint32_t dp_base = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4 * 4u;
+             refl.cs_wgsize_constid = dp_base + IR3_DP_CS(local_group_size_x);
+             refl.cs_num_workgroups_constid = dp_base + IR3_DP_CS(num_work_groups_x);
+--- a/cpp/air-to-nir/tests/test_air_cache.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache.cpp
+@@ -57,6 +57,8 @@
+         ra.imm_const_offset_vec4 != rb.imm_const_offset_vec4 ||
+         ra.vs_driver_param_offset_vec4 != rb.vs_driver_param_offset_vec4 ||
+         ra.vs_driver_param_dwords != rb.vs_driver_param_dwords ||
++        ra.cs_driver_ubo_idx != rb.cs_driver_ubo_idx ||
++        ra.cs_driver_ubo_dwords != rb.cs_driver_ubo_dwords ||
+         ra.vs_clip_dist0_regid != rb.vs_clip_dist0_regid ||
+         ra.vs_clip_dist1_regid != rb.vs_clip_dist1_regid ||
+         ra.vs_clip_mask != rb.vs_clip_mask) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4071,6 +4071,8 @@
+     uint32_t _csWgidConstid;
+     uint32_t _csWgsizeConstid;
+     uint32_t _csNumWorkgroupsConstid;
++    uint16_t _csDriverUboIdx;
++    uint16_t _csDriverUboDwords;
+     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
+     uint32_t _vpcStride;
+     uint32_t _posLoc;
+@@ -4176,6 +4178,8 @@
+     uint32_t _wgidConstid;
+     uint32_t _wgsizeConstid;
+     uint32_t _wgoffsetConstid;
++    uint16_t _driverUboIdx;
++    uint16_t _driverUboDwords;
+     int32_t _constsUboIdx;
+     uint32_t _constantDataOffset;
+     uint32_t _constantDataSize;
+@@ -7768,6 +7772,7 @@
+         fn->_constantDataSize = r.constant_data_size;
+         fn->_shaderFlags = 0;
+         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
++        fn->_shaderFlags |= r.flags & (NM_AIR_REFL_CS_FORCE_LINEAR | NM_AIR_REFL_CS_ROUND_ROBIN);
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -7786,6 +7791,8 @@
+         fn->_csWgidConstid = r.cs_wgid_constid;
+         fn->_csWgsizeConstid = r.cs_wgsize_constid;
+         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
++        fn->_csDriverUboIdx = r.cs_driver_ubo_idx;
++        fn->_csDriverUboDwords = r.cs_driver_ubo_dwords;
+ 
+         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
+         fn->_vfdInstanceRegid = r.vs_instance_id_regid;
+@@ -13878,6 +13885,18 @@
+         }
+         return;
+     }
++    if (!threadsPerThreadgroup.width || !threadsPerThreadgroup.height || !threadsPerThreadgroup.depth ||
++        threadsPerThreadgroup.width > 1024 || threadsPerThreadgroup.height > 1024 ||
++        threadsPerThreadgroup.depth > 64 ||
++        threadsPerThreadgroup.width * threadsPerThreadgroup.height * threadsPerThreadgroup.depth > 1024 ||
++        threadgroupsPerGrid.width > UINT32_MAX || threadgroupsPerGrid.height > UINT32_MAX ||
++        threadgroupsPerGrid.depth > UINT32_MAX || nonUniformThreads.width > UINT32_MAX ||
++        nonUniformThreads.height > UINT32_MAX || nonUniformThreads.depth > UINT32_MAX) {
++        @synchronized(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute grid exceeds hardware limits");
++        }
++        return;
++    }
+     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch (bound textures, bound buffers,
+     // indirectBuffer, and `useResource:` indirect declarations) and record them ATOMICALLY in a
+     // single `_recordCommandAccesses:allowSplit:YES` call! If the batch splits, re-bind PSO and
+@@ -14171,8 +14190,9 @@
+     //   dp+7     = subgroup_size
+     //   dp+8..10 = local_group_size (threadsPerThreadgroup)
+     //   dp+11    = subgroup_id_shift
+-    if (_pipeline->_wgoffsetConstid != 0xFCu) {
+-        const uint32_t dpVec4 = _pipeline->_wgoffsetConstid / 4u;
++    NmV2ResourceInfo driverRes{};
++    uint64_t driverOffset = 0;
++    if (_pipeline->_driverUboDwords || _pipeline->_wgoffsetConstid != 0xFCu) {
+         const uint32_t sgSize = _pipeline->_subgroupSize
+             ? _pipeline->_subgroupSize
+             : 64u;
+@@ -14192,11 +14212,41 @@
+             sgShift, // IR3_DP_CS(subgroup_id_shift) = dp_base + 11
+             0u, 0u, 0u, 0u,
+         };
+-        const uint32_t availVec4 = (_pipeline->_constlenVec4s > dpVec4)
+-            ? (_pipeline->_constlenVec4s - dpVec4)
+-            : 4u;
+-        const uint32_t sendVec4 = (availVec4 < 4u) ? availVec4 : 4u;
+-        if (sendVec4 > 0u) {
++        if (_pipeline->_driverUboDwords) {
++            // The preamble reads these via ldc. Never let CP_MEM_TO_MEM patch
++            // an indirect dispatch's xyz words in the shared read-only arena.
++            NMV2TransientBO *driver = indirectBuf
++                ? nm_v2_alloc_transient_bo_ex(_cmdBuf->_device, NM_RES_BUFFER, dpWords,
++                                               sizeof(dpWords), sizeof(dpWords), NO)
++                : [_cmdBuf _allocDataArenaSlice:dpWords byteLen:sizeof(dpWords)
++                                      allocBytes:sizeof(dpWords) outOffset:&driverOffset];
++            if (!driver) {
++                @synchronized(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"compute driver UBO allocation failed");
++                }
++                return;
++            }
++            if (indirectBuf) [_cmdBuf->_retainedObjects addObject:driver];
++            driverRes = driver->_res;
++            const int32_t rc = nm_v2_batch_set_shader_ubo(
++                _cmdBuf->_batch, 5u, _pipeline->_driverUboIdx, driverRes.token_id,
++                driverRes.token_generation, driverRes.token_kind, driverRes.token_flags,
++                driverOffset, sizeof(dpWords));
++            if (rc != NM_V2_OK) {
++                @synchronized(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(rc, @"compute driver UBO bind failed");
++                }
++                return;
++            }
++        } else {
++            const uint32_t dpVec4 = _pipeline->_wgoffsetConstid / 4u;
++            if (dpVec4 >= _pipeline->_constlenVec4s) {
++                @synchronized(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute parameter offset");
++                }
++                return;
++            }
++            const uint32_t sendVec4 = std::min(4u, _pipeline->_constlenVec4s - dpVec4);
+             const int32_t dprc = nm_v2_batch_set_graphics_constants(
+                 _cmdBuf->_batch, 5u /* SB6_CS_SHADER */,
+                 dpVec4, reinterpret_cast<const uint8_t *>(dpWords),
+@@ -14219,7 +14269,7 @@
+             (_pipeline->_wgoffsetConstid != 0xFCu) ? (_pipeline->_wgoffsetConstid / 4u) : 0xFCu;
+         const uint64_t indVa = indirectBuf->_res.gpu_va + (uint64_t)indirectOffset;
+         const uint64_t indRem = (uint64_t)(indirectBuf->_length - indirectOffset);
+-        NmV2ResourceInfo scratchRes{};
++        NmV2ResourceInfo scratchRes = driverRes;
+         if (numWgConstVec4 != 0xFCu && (((indVa & 15ULL) != 0ULL) || indRem < 16ULL)) {
+             NMV2TransientBO *scratchBo = nm_v2_alloc_transient_bo_ex(
+                 _cmdBuf->_device, NM_RES_BUFFER, nullptr, 0, 64u, NO);
+@@ -14244,7 +14294,7 @@
+             ids, gens, kinds, offsets, slots, boundIsWrite, boundCount,
+             dispatchPushConsts, dispatchPushConstBytes,
+             scratchRes.token_id, scratchRes.token_generation,
+-            scratchRes.token_kind, scratchRes.token_flags, 0ULL);
++            scratchRes.token_kind, scratchRes.token_flags, driverOffset);
+         if (irc != NM_V2_OK) {
+             @synchronized(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(irc, @"nm_v2_batch_dispatch_compute_indirect_ex2 failed");
+@@ -14252,19 +14302,21 @@
+             return;
+         }
+     } else {
+-        const int32_t drc = nm_v2_batch_dispatch_compute_ex(
++        const bool exact = nonUniformThreads.width != 0;
++        const MTLSize grid = exact ? nonUniformThreads : threadgroupsPerGrid;
++        const int32_t drc = nm_v2_batch_dispatch_compute_ex2(
+             _cmdBuf->_batch,
+-            (uint32_t)threadgroupsPerGrid.width,
+-            (uint32_t)threadgroupsPerGrid.height,
+-            (uint32_t)threadgroupsPerGrid.depth,
++            (uint32_t)grid.width,
++            (uint32_t)grid.height,
++            (uint32_t)grid.depth,
+             (uint32_t)threadsPerThreadgroup.width,
+             (uint32_t)threadsPerThreadgroup.height,
+             (uint32_t)threadsPerThreadgroup.depth,
+             ids, gens, kinds, offsets, slots, boundIsWrite, boundCount,
+-            dispatchPushConsts, dispatchPushConstBytes);
++            dispatchPushConsts, dispatchPushConstBytes, exact);
+         if (drc != NM_V2_OK) {
+             @synchronized(_cmdBuf) {
+-                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_ex failed");
++                _cmdBuf->_error = nm_make_error(drc, @"nm_v2_batch_dispatch_compute_ex2 failed");
+             }
+             return;
+         }
+@@ -14288,9 +14340,9 @@
+         return;
+     }
+     const MTLSize groups = MTLSizeMake(
+-        (threadsPerGrid.width + threadsPerThreadgroup.width - 1u) / threadsPerThreadgroup.width,
+-        (threadsPerGrid.height + threadsPerThreadgroup.height - 1u) / threadsPerThreadgroup.height,
+-        (threadsPerGrid.depth + threadsPerThreadgroup.depth - 1u) / threadsPerThreadgroup.depth);
++        (threadsPerGrid.width - 1u) / threadsPerThreadgroup.width + 1u,
++        (threadsPerGrid.height - 1u) / threadsPerThreadgroup.height + 1u,
++        (threadsPerGrid.depth - 1u) / threadsPerThreadgroup.depth + 1u);
+     [self _dispatchInternalWithGrid:groups
+                   nonUniformThreads:threadsPerGrid
+                      indirectBuffer:nil
+@@ -17926,12 +17978,13 @@
+     {
+         CC_SHA256_CTX ctx;
+         CC_SHA256_Init(&ctx);
+-        const uint32_t specWords[18] = {
++        const uint32_t specWords[20] = {
+             fn->_constlenVec4s, fn->_fullRegs, fn->_halfRegs, fn->_branchstack,
+             fn->_sharedSizeBytes, fn->_shaderFlags,
+             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
+             fn->_csLocalIdRegid, fn->_csWgidConstid, fn->_csWgsizeConstid,
+             fn->_csNumWorkgroupsConstid, fn->_immConstOffsetVec4,
++            fn->_csDriverUboIdx, fn->_csDriverUboDwords,
+             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
+             fn->_usesArgbufSlots ? 1u : 0u, fn->_hasBindingReflection ? 1u : 0u,
+         };
+@@ -18024,12 +18077,20 @@
+     pso->_branchstack = fn->_branchstack;
+     pso->_sharedSizeBytes = fn->_sharedSizeBytes;
+     // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4).
+-    pso->_reflectFlags = ((fn->_shaderFlags & 1u) ? (1u << 0) : 0u) |
++    pso->_reflectFlags = (fn->_shaderFlags & (1u | (1u << 20) | (1u << 21))) |
+                          (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+     pso->_localIdRegid = fn->_csLocalIdRegid;
+     pso->_wgidConstid = fn->_csWgidConstid;
+     pso->_wgsizeConstid = fn->_csWgsizeConstid;
+     pso->_wgoffsetConstid = fn->_csNumWorkgroupsConstid;
++    if (fn->_csDriverUboDwords && (fn->_csDriverUboDwords > 16 || fn->_csDriverUboIdx >= 16 ||
++                                  fn->_csNumWorkgroupsConstid != 0xFCu ||
++                                  fn->_csDriverUboIdx == fn->_constsUboIdx)) {
++        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported compute driver UBO layout");
++        return nil;
++    }
++    pso->_driverUboIdx = fn->_csDriverUboIdx;
++    pso->_driverUboDwords = fn->_csDriverUboDwords;
+     pso->_constsUboIdx = fn->_constsUboIdx;
+     pso->_constantDataOffset = fn->_constantDataOffset;
+     pso->_constantDataSize = fn->_constantDataSize;
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -238,6 +238,14 @@
+                                         uint32_t bound_count,
+                                         const uint8_t *push_consts,
+                                         uint32_t push_const_bytes);
++
++int32_t nm_v2_batch_dispatch_compute_ex2(NmV2CommandBatch *batch, uint32_t gx, uint32_t gy, uint32_t gz,
++                                         uint32_t lx, uint32_t ly, uint32_t lz,
++                                         const uint64_t *bound_token_ids, const uint32_t *bound_token_gens,
++                                         const uint16_t *bound_token_kinds, const uint64_t *bound_offsets,
++                                         const uint32_t *bound_slots, const uint8_t *bound_is_write,
++                                         uint32_t bound_count, const uint8_t *push_consts,
++                                         uint32_t push_const_bytes, uint32_t grid_in_threads);
+ 
+ typedef struct NmV2RenderAttachmentDesc {
+     uint64_t token_id;
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -225,6 +225,7 @@
+     DispatchCompute {
+         groups: [u32; 3],
+         local_size: [u32; 3],
++        last_local: u32,
+         bindless_pool: Option<NmResourceToken>,
+         bound_resources: Vec<(NmResourceToken, u32)>,
+         push_constants: Vec<u8>,
+@@ -1052,9 +1053,52 @@
+     }
+ 
+     pub fn dispatch_compute(
++        &mut self,
++        groups: [u32; 3],
++        local_size: [u32; 3],
++        bindless_pool: Option<NmResourceToken>,
++        bound_resources: Vec<(NmResourceToken, u32)>,
++        push_constants: Vec<u8>,
++    ) {
++        self.record_dispatch(groups, local_size, 0, bindless_pool, bound_resources, push_constants);
++    }
++
++    /// Metal dispatchThreads supplies the exact grid rather than rounded group counts.
++    /// Opcode 11 retains the original layout for full groups. For partial groups the
++    /// high word of args[3] is bit 31 plus three ten-bit (last_local_size - 1) fields.
++    pub fn dispatch_threads(
++        &mut self,
++        threads: [u32; 3],
++        local_size: [u32; 3],
++        bindless_pool: Option<NmResourceToken>,
++        bound_resources: Vec<(NmResourceToken, u32)>,
++        push_constants: Vec<u8>,
++    ) -> Result<(), PlanError> {
++        if threads.contains(&0) || local_size.contains(&0) || local_size[2] > 64
++            || local_size.iter().any(|&n| n > 1024) || local_size.iter().product::<u32>() > 1024
++        {
++            return Err(EmitStatus::InvalidArgument.into());
++        }
++        let groups = std::array::from_fn(|i| threads[i].div_ceil(local_size[i]));
++        let mut last_local = 0;
++        if (0..3).any(|i| threads[i] % local_size[i] != 0) {
++            if self.backend_kind != BackendKind::XnuAdreno {
++                return Err(EmitStatus::UnsupportedFeature.into());
++            }
++            last_local = 1 << 31;
++            for i in 0..3 {
++                last_local |= ((threads[i] - 1) % local_size[i]) << (10 * i);
++            }
++        }
++        self.record_dispatch(groups, local_size, last_local, bindless_pool, bound_resources, push_constants);
++        Ok(())
++    }
++
++    fn record_dispatch(
+         &mut self,
+         groups: [u32; 3],
+         local_size: [u32; 3],
++        last_local: u32,
+         bindless_pool: Option<NmResourceToken>,
+         bound_resources: Vec<(NmResourceToken, u32)>,
+         push_constants: Vec<u8>,
+@@ -1068,6 +1112,7 @@
+         self.ops.push(PlannedOp::DispatchCompute {
+             groups,
+             local_size,
++            last_local,
+             bindless_pool,
+             bound_resources,
+             push_constants,
+@@ -3197,6 +3242,7 @@
+                 PlannedOp::DispatchCompute {
+                     groups,
+                     local_size,
++                    last_local,
+                     bindless_pool,
+                     bound_resources,
+                     push_constants,
+@@ -3252,7 +3298,7 @@
+                             u64::from(groups[0]) | (u64::from(groups[1]) << 32),
+                             u64::from(groups[2]),
+                             u64::from(local_size[0]) | (u64::from(local_size[1]) << 32),
+-                            u64::from(local_size[2]),
++                            u64::from(local_size[2]) | (u64::from(last_local) << 32),
+                             bindless_va,
+                         ],
+                     });
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1919,6 +1919,33 @@
+     push_consts: *const u8,
+     push_const_bytes: u32,
+ ) -> i32 {
++    nm_v2_batch_dispatch_compute_ex2(
++        batch, gx, gy, gz, lx, ly, lz, bound_token_ids, bound_token_gens, bound_token_kinds,
++        bound_offsets, bound_slots, bound_is_write, bound_count, push_consts, push_const_bytes, 0,
++    )
++}
++
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_batch_dispatch_compute_ex2(
++    batch: *mut NmV2CommandBatch,
++    gx: u32,
++    gy: u32,
++    gz: u32,
++    lx: u32,
++    ly: u32,
++    lz: u32,
++    bound_token_ids: *const u64,
++    bound_token_gens: *const u32,
++    bound_token_kinds: *const u16,
++    bound_offsets: *const u64,
++    bound_slots: *const u32,
++    bound_is_write: *const u8,
++    bound_count: u32,
++    push_consts: *const u8,
++    push_const_bytes: u32,
++    grid_in_threads: u32,
++) -> i32 {
+     guard_ffi(|| {
+         if batch.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+@@ -1974,7 +2001,15 @@
+         } else {
+             Vec::new()
+         };
+-        p.dispatch_compute([gx, gy, gz], [lx, ly, lz], None, bound, pc);
++        match grid_in_threads {
++            0 => p.dispatch_compute([gx, gy, gz], [lx, ly, lz], None, bound, pc),
++            1 => {
++                if p.dispatch_threads([gx, gy, gz], [lx, ly, lz], None, bound, pc).is_err() {
++                    return NM_V2_ERR_INVALID_ARG;
++                }
++            }
++            _ => return NM_V2_ERR_INVALID_ARG,
++        }
+         NM_V2_OK
+     })
+ }
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1923,6 +1923,8 @@
+             }
+ 
+             case NM_CMD_DISPATCH_COMPUTE: {
++                // Gen8 can encode a partial last workgroup. Never round it up here.
++                if (cmd.inline_args[3] >> 32) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 if (!writer.compute_state().valid) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+--- /dev/null
++++ b/rust/metal-plan/examples/emit_a830_compute_grids.rs
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//! Emit opcode 11 records for Adreno830ComputeTest's real AIR pipeline.
++use metal_plan::{CacheOwnershipTracker, CommandPlan, MemoryLimits, ResourceRegistry};
++use native_metal_schema::BackendKind;
++
++fn main() {
++    let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++    let local = [8, 4, 2];
++    for grid in [[56, 12, 4], [51, 10, 3], [1, 1, 1], [u32::MAX, 4, 2]] {
++        plan.dispatch_threads(grid, local, None, Vec::new(), Vec::new()).unwrap();
++    }
++    assert!(plan.dispatch_threads([1, 1, 1], [1024, 1, 2], None, Vec::new(), Vec::new()).is_err());
++    assert!(plan.dispatch_threads([1, 1, 1], [0, 1, 1], None, Vec::new(), Vec::new()).is_err());
++    let registry = ResourceRegistry::new(1, MemoryLimits::default());
++    let batch = plan.freeze_to_batch(&registry, &mut CacheOwnershipTracker::default(), 1).unwrap();
++    std::fs::write(std::env::args_os().nth(1).expect("output batch path"), batch.batch_bytes).unwrap();
++}

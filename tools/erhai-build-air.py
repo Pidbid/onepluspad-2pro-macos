@@ -44,9 +44,12 @@ def prepare(out, mesa, native, elden):
     export(native, PINS['native_metal']['commit'], out, AIR / 'src', AIR / 'include')
     export(elden, PINS['elden']['commit'] + ':gpu-metal/native-metal-a830', out,
            AIR / 'src', AIR / 'include', 'patches/000*.patch')
-    # git apply skips paths outside the current prefix when out is below a checkout.
-    run('git', 'apply', *sorted((out / 'patches').glob('000*.patch')), cwd=out / 'mesa',
-        env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(out)))
+    # Keep the compiler's reflection and cache ABI identical to the Metal plugin's.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(out))
+    run('git', 'apply', *sorted((out / 'patches').glob('000*.patch')), cwd=out / 'mesa', env=env)
+    run('git', 'apply', '--include=cpp/air-to-nir/src/*', '--include=cpp/air-to-nir/include/*',
+        ROOT / 'userland/metal/Adreno830/0005-compute-driver.patch', cwd=out,
+        env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(out.parent)))
 
 
 def build(out, arch, jobs):

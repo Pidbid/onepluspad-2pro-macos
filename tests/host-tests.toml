@@ -1353,8 +1353,8 @@ name = "metal-a830-fill"
 paths = ["pins/native-metal.lock.toml", "tools/erhai-build-a830.sh", "tools/erhai-prepare-a830.sh",
          "userland/metal/Adreno830/", "tools/erhai-a830-", "tools/Adreno830",
          "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuInputs.h",
-         "tests/metal/a830_fill", "tests/metal/a830_transport.rs", "drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4/",
-         "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h"]
+         "tests/metal/a830_fill", "tests/metal/a830_packets.sh", "tests/metal/Adreno830", "tests/metal/a830_transport.rs",
+         "drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4/", "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h"]
 needs = ["NATIVE_METAL_SOURCE", "ELDEN_SOURCE"]
 run = '''
 bash tools/erhai-build-a830.sh
@@ -1379,6 +1379,7 @@ rustc --edition=2024 --crate-name backend_xnu_adreno --crate-type=rlib "$nm/rust
 rustc --edition=2024 --test -L "$OUT" --extern native_metal_schema --extern metal_plan --extern backend_xnu_adreno \
     tests/metal/a830_transport.rs -o "$OUT/transport"
 "$OUT/transport"
+bash tests/metal/a830_packets.sh "$nm" "$OUT"
 '''
 
 [[test]]

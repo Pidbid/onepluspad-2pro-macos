@@ -1,0 +1,20 @@
+SPDX-License-Identifier: MIT
+Gen8 cache events: Mesa 85fda3b freedreno_gpu_event.h:113-119 and tu_cmd_buffer.cc:366-410.
+
+--- a/cpp/pm4-a830/src/pm4_a830.cpp
++++ b/cpp/pm4-a830/src/pm4_a830.cpp
+@@ -227,11 +227,12 @@
+         }
+     }
+     if (flush_writes) {
+-        if ((st = emit_ev7(CACHE_FLUSH7)) != NM_EMIT_OK) return st;
+-        if ((st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u)) != NM_EMIT_OK) return st;
++        if ((st = emit_ev7(CACHE_CLEAN)) != NM_EMIT_OK) return st;
+     }
+     if (invalidate_reads) {
+         if ((st = emit_ev7(CACHE_INVALIDATE7)) != NM_EMIT_OK) return st;
+     }
++    if (clean_ccu && (st = emit_ev7(CCU_RESOLVE_CLEAN)) != NM_EMIT_OK) return st;
++    if (flush_writes && (st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0u)) != NM_EMIT_OK) return st;
+     return emit_wfi();
+ }

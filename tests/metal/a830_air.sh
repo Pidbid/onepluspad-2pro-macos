@@ -10,6 +10,7 @@ compiler=${LLVM_AS:-llvm-as}
 source_dir=$(cd "$(dirname "$0")" && pwd)
 printf '%s  %s\n' 186eea4a11433b2c5be5fd4e540199ef647b631d2280be07ea56937761de6679 "$fixture" | shasum -a 256 -c -
 "$compiler" "$fixture" -o "$out/runtime_examples.air"
+python3 "$source_dir/a830_metallib.py" "$out/runtime_examples.air" "$out/runtime_examples.metallib"
 for arch in "$host" arm64e; do
     xcrun lipo "$out/$arch/libAdreno830Air.a" -verify_arch "$arch"
     bin="$out/$arch/verify"
@@ -29,6 +30,7 @@ test ! -e "$out/absent.ir3"
 for entry in scale_and_offset colored_vertex colored_fragment; do
     code="$out/$entry.ir3"
     "$out/$host/verify" "$out/runtime_examples.air" "$entry" "$code"
+    "$out/$host/verify" "$out/runtime_examples.metallib" "$entry" "$out/$entry.dynamic.ir3"
     "$disasm" -c 44050001 "$code" >"$code.txt" 2>"$code.err"
     test ! -s "$code.err" || { cat "$code.err" >&2; exit 1; }
     grep -Eq '[[:space:])]end$' "$code.txt"

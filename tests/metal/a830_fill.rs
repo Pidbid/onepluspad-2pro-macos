@@ -21,6 +21,27 @@ fn freeze(words: u32, base: u64, offset: u32, value: u32) -> Vec<u8> {
     plan.freeze_to_batch(&registry, &mut CacheOwnershipTracker::default(), 1).unwrap().batch_bytes
 }
 
+fn transfers() -> Vec<u8> {
+    let mut registry = ResourceRegistry::new(1, MemoryLimits::default());
+    let mut buffer = |id: u64| registry.register_resource(NmResourceDescriptor {
+        token: NmResourceToken { id, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
+        gpu_addr: NmGpuAddress {
+            va: id << 32, address_space_generation: 1, size_bytes: 4096, align_bytes: 4096, flags: 0,
+        },
+        visibility: ResourceRegistry::default_visibility_for(CoherencyMode::NonCoherent, false),
+        layout: ImageLayout::Linear as u16, pixel_format: PixelFormat::None as u16,
+        width: 4096, height: 1, stride_bytes: 4096,
+    }, None, None).unwrap();
+    let (src, dst) = (buffer(8), buffer(9));
+    let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, batch_flags::RELEASE_NO_SAMPLING);
+    plan.blit_fill_buffer(src, 64, 64, 0x8765_4321);
+    plan.blit_copy_buffer(src, 64, dst, 128, 64);
+    plan.signal_event(Some(dst), 512, 7).unwrap();
+    plan.wait_event(Some(dst), 512, 7, true).unwrap();
+    plan.write_timestamp(dst, 520);
+    plan.freeze_to_batch(&registry, &mut CacheOwnershipTracker::default(), 1).unwrap().batch_bytes
+}
+
 fn main() {
     let out = PathBuf::from(env::var_os("OUT").unwrap());
     let batch = out.join("fill.bin");
@@ -71,5 +92,6 @@ fn main() {
         reject(&bytes, &format!("NmEmitStatus {status})"));
     }
     fs::write(&batch, valid).unwrap();
+    fs::write(out.join("transfers.bin"), transfers()).unwrap();
     println!("A830 fill: 4 producer-to-decoder cases and 8 rejected inputs passed");
 }
