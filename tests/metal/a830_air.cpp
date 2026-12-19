@@ -68,15 +68,21 @@ int main(int argc, char **argv)
             std::printf("  %s index=%u kind=%u access=%u set=%u slot=%u size=%u\n",
                         b.name, b.metal_index, b.kind, b.access, b.desc_set, b.desc_slot, b.buffer_size);
         }
-        std::ofstream out(argv[3], std::ios::binary);
-        out.write(reinterpret_cast<const char *>(sh.ir3_bytes), code);
-        out.close();
-        ok = out.good();
+        // Only sizedwords is executable; the uploaded binary also includes the
+        // compiler's alignment padding and any appended constant data.
+        auto save = [&](const std::string &path, size_t length) {
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(sh.ir3_bytes), length);
+            out.close();
+            return out.good();
+        };
+        ok = save(argv[3], code) && save(std::string(argv[3]) + ".bin", sh.ir3_byte_count);
     } else {
         std::fprintf(stderr, "%s: status=%d, %s\n", argv[2], st,
                      sh.error_detail_utf8 ? sh.error_detail_utf8 : "invalid compiler result");
     }
     nm_air_shader_free(&sh);
     nm_air_compiler_destroy(compiler);
+    if (st == NM_AIR_ERR_FUNCTION_NOT_FOUND) return 3;
     return ok ? 0 : 1;
 }
