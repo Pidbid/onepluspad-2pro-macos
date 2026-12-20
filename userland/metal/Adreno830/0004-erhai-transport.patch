@@ -41,8 +41,8 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
  
      const KERN_SUCCESS: KernReturn = 0;
 -    const K_IO_MAP_ANYWHERE: u32 = 1;
-+    // IOMapTypes.h: kIOMapAnywhere | kIOMapWriteCombineCache.
-+    const OWNED_MAP_OPTIONS: u32 = 1 | (4 << 8);
++    const MAP_ANYWHERE: u32 = 1;
++    const MAP_WRITE_COMBINE: u32 = 4 << 8;
  
      #[link(name = "IOKit", kind = "framework")]
      unsafe extern "C" {
@@ -51,7 +51,7 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
          fn IOServiceOpen(
              service: IoService,
              owning_task: MachPort,
-@@ -125,305 +118,73 @@
+@@ -125,305 +118,76 @@
          ) -> KernReturn;
      }
  
@@ -63,6 +63,7 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
      pub struct IoKitAdrenoTransport {
          connect: IoConnect,
 -        channel: TransportChannel,
++        cached: bool,
 -    }
 -
 -    // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
@@ -126,15 +127,6 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
 +        }
 +        if bytes != output.len() {
 +            return Err(XnuAdrenoError::AbiMismatch("wrong NativeAdrenoABI reply size"));
-+        }
-+        if method == method::GET_DEVICE_INFO {
-+            let mut info = NativeAdrenoAbiDeviceInfo::default();
-+            let dst = crate::abi::as_bytes_mut(&mut info);
-+            if dst.len() != bytes { return Err(XnuAdrenoError::AbiMismatch("invalid DeviceInfo")); }
-+            dst.copy_from_slice(output);
-+            if info.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
-+                return Err(XnuAdrenoError::UnsupportedChip(info.chip_id));
-+            }
 +        }
 +        Ok(bytes)
 +    }
@@ -329,7 +321,7 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
 +            if status != KERN_SUCCESS || connect == 0 {
 +                return Err(XnuAdrenoError::IoKitError { method: 0, status });
 +            }
-+            Ok(Self { connect })
++            Ok(Self { connect, cached: false })
 +        }
 +
 +        pub fn raw_connect(&self) -> IoConnect { self.connect }
@@ -406,11 +398,22 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
 -                }
 -            }
 +        fn call_tunnel(&mut self, method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
-+            call(self.connect, method, input, output)
++            let bytes = call(self.connect, method, input, output)?;
++            if method == method::GET_DEVICE_INFO {
++                let mut info = NativeAdrenoAbiDeviceInfo::default();
++                let dst = crate::abi::as_bytes_mut(&mut info);
++                if dst.len() != bytes { return Err(XnuAdrenoError::AbiMismatch("invalid DeviceInfo")); }
++                dst.copy_from_slice(output);
++                if info.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++                    return Err(XnuAdrenoError::UnsupportedChip(info.chip_id));
++                }
++                self.cached = info.flags & crate::abi::device_flags::CACHED_COHERENT != 0;
++            }
++            Ok(bytes)
          }
  
          fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
-@@ -433,10 +194,10 @@
+@@ -433,10 +197,10 @@
                  IOConnectMapMemory64(
                      self.connect,
                      token,
@@ -419,11 +422,11 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
                      &mut addr,
                      &mut size,
 -                    K_IO_MAP_ANYWHERE,
-+                    OWNED_MAP_OPTIONS,
++                    MAP_ANYWHERE | if self.cached { 0 } else { MAP_WRITE_COMBINE },
                  )
              };
              if kr != KERN_SUCCESS || addr == 0 || size == 0 {
-@@ -450,7 +211,7 @@
+@@ -450,7 +214,7 @@
  
          fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
              let kr = unsafe {
@@ -452,7 +455,15 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
          }
  
          let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
-@@ -362,6 +370,9 @@
+@@ -358,10 +366,17 @@
+     pub fn owned_is_coherent(&self) -> bool {
++        // Sm8750Gpu advertises full snooping via DeviceInfo, not Query.
++        if self.dev_info.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++            return self.dev_info.flags & abi::device_flags::CACHED_COHERENT != 0;
++        }
+         (self.params.flags & params_flags::OWNED_COHERENT) != 0
+     }
+ 
      pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
          let mut p = NativeAdrenoAbiParams::default();
          self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
@@ -462,7 +473,7 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
          self.params = p;
          let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
          if pressure {
-@@ -1094,7 +1105,11 @@
+@@ -1094,7 +1109,11 @@
          if !align.is_power_of_two() {
              return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
          }
@@ -475,6 +486,20 @@ Based on UniXNU/NativeMetal ed1ac63 with Thxsry/unixnu-elden dc8756a Gen8 inputs
  
          let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
              if let Some(host_addr) = req.external_handle {
+@@ -1362,6 +1381,13 @@
+                 )
+             }
++        } else if is_imported && self.dev_info.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL
++            && self.owned_is_coherent()
++        {
++            // NativeAdrenoVm::attributes: level 2 covers writable imports as well.
++            let sweeps = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
++                | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
++            (CoherencyMode::OwnedCoherent, vis_flags & !sweeps, map_perm::READ | map_perm::WRITE)
+         } else if is_imported {
+             (coherency, vis_flags, map_perm::READ | map_perm::WRITE)
+         } else {
+             (coherency, vis_flags, req.visibility.gpu_access_mask)
 --- a/rust/metal-plan/src/layout.rs
 +++ b/rust/metal-plan/src/layout.rs
 @@ -1174,7 +1174,7 @@

@@ -76,6 +76,38 @@ fn distinct_owned_and_imported_buffers_use_the_connection_window() {
 }
 
 #[test]
+fn writable_surface_maintenance_follows_device_info_across_pressure_queries() {
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut page = Page([0; 4096]);
+    for (coherent, explicit) in [(false, false), (true, false), (true, true)] {
+        let mut client = Client::new();
+        if coherent { client.info.flags |= device_flags::CACHED_COHERENT; }
+        let mut gpu = XnuAdrenoBackend::new(client, 1).unwrap();
+        assert!(!gpu.has_memory_pressure().unwrap());
+        assert_eq!(gpu.owned_is_coherent(), coherent);
+        let mut visibility = ResourceRegistry::default_visibility_for(CoherencyMode::HostImportExplicitMaint, false);
+        visibility.gpu_access_mask = map_perm::READ | map_perm::WRITE;
+        // nm_v2_resource_alloc_ex leaves the policy to the backend. An explicit
+        // caller requirement must still survive on fully coherent devices.
+        if !explicit { visibility.capability_flags = 0; }
+        let desc = gpu.allocate_or_import(&ResourceAllocRequest {
+            kind: ResourceKind::ExternalIoSurface as u16, size_bytes: 4096, align_bytes: 4096,
+            layout: ImageLayout::Linear as u16, pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+            width: 32, height: 32, stride_bytes: 128, visibility,
+            external_handle: Some(page.0.as_mut_ptr() as u64),
+        }).unwrap();
+        assert_ne!(desc.visibility.capability_flags & native_metal_schema::visibility_flags::EXTERNAL_SHARED, 0);
+        assert_ne!(desc.visibility.capability_flags & native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND, 0);
+        gpu.make_gpu_visible(desc.token).unwrap();
+        gpu.make_cpu_visible(desc.token).unwrap();
+        assert_eq!(gpu.cpu_clean_count, u64::from(!coherent || explicit));
+        assert_eq!(gpu.cpu_invalidate_count, u64::from(!coherent || explicit));
+        gpu.free_bo(desc.token).unwrap();
+    }
+}
+
+#[test]
 fn reject_incompatible_device_before_queue_creation() {
     for (chip, start, size, flags) in [(0, 4096, 4096, 1), (ADRENO830_CHIP_ID_KGSL, 0, 4096, 1),
         (ADRENO830_CHIP_ID_KGSL, 4096, 4096, 0), (ADRENO830_CHIP_ID_KGSL, 4096, 4095, 1),

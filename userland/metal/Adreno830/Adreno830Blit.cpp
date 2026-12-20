@@ -255,7 +255,10 @@ NmEmitStatus buffers(IB &ib, const NmCommandRecord &cmd, const Resource *res, ui
             }
             return NM_EMIT_OK;
         }
-        BLIT_TRY(ib.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0));
+        // CP reads do not implicitly wait for earlier GPU-side cache events on
+        // Gen8 (Mesa tu_cmd_buffer.cc:6112-6136). Drain the producer before CP_MEMCPY.
+        BLIT_TRY(ib.emit_barrier(true, true, true));
+        BLIT_TRY(ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0));
         return cpCopy(ib, a[0], va, bytes);
     }
     if ((va | bytes) & 3) return alignment;
@@ -353,7 +356,8 @@ NmEmitStatus region(IB &ib, const NmBufferTextureCopyPayload &p, bool upload,
         const uint64_t first = t.va + uint64_t(p.origin_y) * t.pitch + p.origin_x * f.cpp;
         if (t.tile == TILE6_LINEAR && !((first | p.buf_va | row) & 3) &&
             (p.copy_height == 1 || !((p.buf_bytes_per_row | t.pitch) & 3))) {
-            BLIT_TRY(ib.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0));
+            BLIT_TRY(ib.emit_barrier(true, true, true));
+            BLIT_TRY(ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0));
             const bool packed = t.pitch == row && p.buf_bytes_per_row == row;
             for (uint32_t y = 0; y < (packed ? 1 : p.copy_height); ++y) {
                 const auto b = p.buf_va + uint64_t(y) * p.buf_bytes_per_row;

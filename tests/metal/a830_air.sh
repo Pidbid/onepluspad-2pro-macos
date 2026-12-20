@@ -10,7 +10,7 @@ compiler=${LLVM_AS:-llvm-as}
 source_dir=$(cd "$(dirname "$0")" && pwd)
 printf '%s  %s\n' 186eea4a11433b2c5be5fd4e540199ef647b631d2280be07ea56937761de6679 "$fixture" | shasum -a 256 -c -
 "$compiler" "$fixture" -o "$out/runtime_examples.air"
-python3 "$source_dir/a830_metallib.py" "$out/runtime_examples.air" "$out/runtime_examples.metallib"
+python3 "$source_dir/a830_metallib.py" "$fixture" "$out/runtime_examples.metallib" "$compiler"
 for arch in "$host" arm64e; do
     xcrun lipo "$out/$arch/libAdreno830Air.a" -verify_arch "$arch"
     bin="$out/$arch/verify"
