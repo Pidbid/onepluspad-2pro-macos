@@ -1,0 +1,31 @@
+SPDX-License-Identifier: MIT
+Drive Adreno vertex destination masks from shader reflection, independently of source attribute width.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6462,7 +6462,9 @@
+                 SpillSlot ss;
+                 if (!create_spill_slot(inst.type_id, "phi", ss)) {
+                     return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+-                                "unsupported aggregate/value type in PHI node");
++                                "unsupported PHI in " + fn.name + " type=" + std::to_string(inst.type_id) +
++                                " kind=" + std::to_string(inst.type_id < cur_mod_->types.size() ?
++                                    unsigned(cur_mod_->types[inst.type_id].kind) : UINT32_MAX));
+                 }
+                 attach_multi_base_slot(inst.value_id, ss);
+                 phi_slots[inst.value_id] = std::move(ss);
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18413,7 +18413,11 @@
+                 BOOL foundAttr = NO;
+                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
+                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
+-                        attrDstRegid = vr.inputs[k].regid & 0xFFu;
++                        // The fetch format controls input bytes. The shader's
++                        // mask controls VFD expansion (e.g. float2 -> xy01).
++                        const uint32_t mask = vr.inputs[k].compmask & 15u;
++                        if (!mask || (vr.inputs[k].regid & 255u) == NM_AIR_INVALID_REGID) continue;
++                        attrDstRegid = (vr.inputs[k].regid & 255u) | (mask << 8);
+                         foundAttr = YES;
+                         break;
+                     }

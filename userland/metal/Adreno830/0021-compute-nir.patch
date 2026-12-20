@@ -1,0 +1,93 @@
+SPDX-License-Identifier: MIT
+Adapt compute cleanup, short indirect local array lowering and live-range sinking from UniXNU/NativeMetal 24d15979.
+
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v14+a830-forwarding+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v17+a830-small-ssa+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -51,9 +51,20 @@
+ }
+ 
+ void run_frontend_nir_passes(nir_shader *nir) {
++    const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+     nir_lower_global_vars_to_local(nir);
++    if (compute) {
++        nir_opt_deref(nir);
++        nir_opt_find_array_copies(nir);
++        nir_opt_copy_prop_vars(nir);
++        nir_opt_dead_write_vars(nir);
++    }
+     nir_split_var_copies(nir);
+     nir_lower_var_copies(nir);
++    if (compute) {
++        nir_opt_copy_prop_vars(nir);
++        nir_opt_combine_stores(nir, nir_var_function_temp);
++    }
+     nir_lower_vars_to_ssa(nir);
+     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+ 
+@@ -67,11 +78,20 @@
+         nir_lower_compute_system_values(nir, &cs_opts);
+     }
+ 
+-    for (int iter = 0; iter < 6; ++iter) {
+-        bool progress = false;
++    nir_opt_peephole_select_options select{};
++    select.limit = 16;
++    select.indirect_load_ok = true;
++    select.expensive_alu_ok = true;
++    auto optimize = [&]() {
++        bool progress = compute && nir_opt_idiv_const(nir, 32);
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_constant_folding(nir);
+         progress |= nir_opt_algebraic(nir);
++        if (compute) {
++            progress |= nir_opt_peephole_select(nir, &select);
++            progress |= nir_opt_intrinsics(nir);
++            progress |= nir_opt_shrink_vectors(nir, false);
++        }
+         progress |= nir_opt_dce(nir);
+         progress |= nir_opt_cse(nir);
+         progress |= nir_opt_dead_cf(nir);
+@@ -79,9 +99,31 @@
+         progress |= nir_opt_loop(nir);
+         progress |= nir_opt_remove_phis(nir);
+         progress |= nir_opt_undef(nir);
+-        if (!progress) break;
++        return progress;
++    };
++    for (int iter = 0; iter < (compute ? 32 : 6); ++iter) {
++        if (!optimize()) break;
+     }
+ 
++    // NativeMetal: lower small dynamically indexed temporaries to SSA before
++    // IR3 reserves contiguous GPRs across a barrier for the entire array.
++    if (compute && !exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals) &&
++        nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 8)) {
++        nir_opt_deref(nir);
++        nir_opt_copy_prop_vars(nir);
++        nir_opt_dead_write_vars(nir);
++        nir_split_var_copies(nir);
++        nir_lower_var_copies(nir);
++        nir_opt_combine_stores(nir, nir_var_function_temp);
++        nir_lower_vars_to_ssa(nir);
++        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
++        for (int i = 0; i < 4; ++i) {
++            if (!optimize()) break;
++        }
++    }
++    // Shorten live ranges across cold branches before IR3 allocates registers.
++    if (compute) nir_opt_sink(nir, static_cast<nir_move_options>(
++        nir_move_const_undef | nir_move_copies | nir_move_load_ubo | nir_move_alu));
+     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ }
+ 

@@ -1,0 +1,46 @@
+SPDX-License-Identifier: MIT
+Defer rejection of BF16 spill slots until specialization leaves a live edge.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6113,6 +6113,7 @@
+         uint32_t type_id = 0;
+         bool is_ptr_offset = false;
+         bool is_agg = false;
++        bool needs_bfloat = false;
+         bool has_ptr_tmpl = false;
+         bool has_null_state = false;
+         nir_variable *var = nullptr;            // SSA value or Pointer byte_offset
+@@ -6128,6 +6129,14 @@
+         out.type_id = tid;
+         if (depth > 8 || leaf_budget == 0 || tid >= cur_mod_->types.size()) return false;
+         const AirType &t = cur_mod_->types[tid];
++        // Spill slots are planned before specialization eliminates dead
++        // branches. Do not reject a mixed-type library until an edge is live.
++        if (t.kind == TypeKind::BFloat || (t.kind == TypeKind::Vector &&
++            t.elem_type < cur_mod_->types.size() && cur_mod_->types[t.elem_type].kind == TypeKind::BFloat)) {
++            --leaf_budget;
++            out.needs_bfloat = true;
++            return true;
++        }
+         if (t.kind == TypeKind::Pointer) {
+             --leaf_budget;
+             out.is_ptr_offset = true;
+@@ -6632,6 +6641,8 @@
+ 
+         std::function<bool(uint32_t, SpillSlot &, const AirVal &)> store_to_slot =
+             [&](uint32_t vid, SpillSlot &ss, const AirVal &dv) -> bool {
++            if (ss.needs_bfloat)
++                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BF16 spill requires explicit emulation in " + fn.name);
+             if (ss.is_ptr_offset && dv.is_ptr) {
+                 const PointerRef *cur = ss.has_ptr_tmpl
+                                             ? &ss.ptr_tmpl
+@@ -6677,6 +6688,8 @@
+ 
+         std::function<bool(uint32_t, const SpillSlot &, AirVal &)> load_from_slot =
+             [&](uint32_t vid, const SpillSlot &ss, AirVal &out_av) -> bool {
++            if (ss.needs_bfloat)
++                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BF16 reload requires explicit emulation in " + fn.name);
+             out_av = AirVal{};
+             out_av.type_id = ss.type_id;
+             if (ss.is_ptr_offset) {

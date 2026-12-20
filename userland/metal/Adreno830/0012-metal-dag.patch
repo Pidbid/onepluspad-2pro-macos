@@ -1,0 +1,44 @@
+SPDX-License-Identifier: MIT
+Route Metal text stitching requests through the native AIR graph linker.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -32,6 +32,7 @@
+ #include <vector>
+ 
+ #include "NativeMetalV2FFI.h"
++#include "Adreno830Stitch.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a830/include/pm4_a830/descriptors_a830.h"
+@@ -17759,6 +17760,30 @@
+ }
+ #endif
+ 
++// _MTLDevice's serializer assumes Apple's private _MTLFunction storage.
++// Do not pass it NMV2Function objects: keep their AIR and specializations.
++- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions
++                               error:(NSError **)error {
++    NSMutableSet *symbols = [NSMutableSet set];
++    for (id<MTLFunction> function in functions) {
++        if (![function isKindOfClass:[NMV2Function class]] || function.device != (id<MTLDevice>)self ||
++            !function.name.length || [symbols containsObject:function.name]) {
++            if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"invalid DAG function");
++            return nil;
++        }
++        [symbols addObject:function.name];
++    }
++    auto graphs = dag.length ? adreno830::StitchReader(dag).read(symbols) : nil;
++    if (!graphs) {
++        if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"invalid or unresolved Metal stitching DAG");
++        return nil;
++    }
++    MTLStitchedLibraryDescriptor *descriptor = [MTLStitchedLibraryDescriptor new];
++    descriptor.functionGraphs = graphs;
++    descriptor.functions = functions;
++    return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:descriptor error:error];
++}
++
+ - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                                              error:(NSError **)error {
+     if (!descriptor || ![descriptor isKindOfClass:[MTLStitchedLibraryDescriptor class]]) {

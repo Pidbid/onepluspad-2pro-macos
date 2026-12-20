@@ -1,0 +1,308 @@
+SPDX-License-Identifier: MIT
+Keep Erhai mappings on replay, not on context loss. Retire confirmed fences without publishing uncertain results.
+
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -623,6 +623,7 @@
+         if st.faults != self.last_faults {
+             let before = self.last_faults;
+             self.last_faults = st.faults;
++            self.last_suspends = st.suspends;
+             self.address_space_generation += 1;
+             self.purge_ib_pool();
+             return Err(XnuAdrenoError::GpuFault {
+@@ -633,8 +634,12 @@
+         if st.suspends != self.last_suspends {
+             let before = self.last_suspends;
+             self.last_suspends = st.suspends;
+-            self.address_space_generation += 1;
+-            self.purge_ib_pool();
++            // Sm8750Gpu increments suspends for every connection after ring
++            // replay. Only the fault counter invalidates this connection's mappings.
++            if self.dev_info.chip_id != native_metal_schema::ADRENO830_CHIP_ID_KGSL {
++                self.address_space_generation += 1;
++                self.purge_ib_pool();
++            }
+             return Err(XnuAdrenoError::GpuSuspended {
+                 suspends_before: before,
+                 suspends_after: st.suspends,
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -102,6 +102,8 @@
+ pub const NM_V2_ERR_UNSUPPORTED: i32 = -5;
+ pub const NM_V2_ERR_FAULT: i32 = -6;
+ pub const NM_V2_ERR_TIMEOUT: i32 = -10;
++// Confirmed retired, but replay may have skipped this submission.
++pub const NM_V2_ERR_RECOVERED: i32 = -11;
+ pub const NM_V2_ERR_PANIC: i32 = -99;
+ 
+ const K_IORETURN_TIMEOUT: i32 = -536_870_186;
+@@ -213,6 +215,7 @@
+     next_view_seq: u64,
+     last_submitted_fence: u64,
+     last_completed_fence: u64,
++    recovered_through: u64,
+     start_time: std::time::Instant,
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+@@ -286,6 +289,28 @@
+         }
+     }
+ 
++    // Called only after WAIT_FENCE confirmed retirement. Erhai does not identify
++    // the skipped job through GetStatus, so never present a potentially lost
++    // result. Keep later, still-running IBs pinned until their own fence passes.
++    fn finish_wait(&mut self, fence: NmFenceToken, status: Result<(), backend_xnu_adreno::XnuAdrenoError>) -> i32 {
++        self.retire_completed_fences_up_to(fence.value, fence);
++        self.last_completed_fence = self.last_completed_fence.max(fence.value);
++        match status {
++            Ok(()) => {}
++            Err(backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. })
++                if self.backend.address_space_generation() == fence.generation => {
++                self.recovered_through = self.last_submitted_fence;
++            }
++            Err(_) => return NM_V2_ERR_FAULT,
++        }
++        if fence.value <= self.recovered_through {
++            return NM_V2_ERR_RECOVERED;
++        }
++        self.telemetry.completed_count = self.telemetry.completed_count.saturating_add(1);
++        self.telemetry.last_complete_ns = self.start_time.elapsed().as_nanos() as u64;
++        NM_V2_OK
++    }
++
+     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
+         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+         let keys_to_drain: Vec<u64> = self
+@@ -402,6 +427,7 @@
+                 next_view_seq: 1,
+                 last_submitted_fence: 0,
+                 last_completed_fence: 0,
++                recovered_through: 0,
+                 start_time: std::time::Instant::now(),
+                 telemetry: DeviceTelemetry::default(),
+                 view_to_root: BTreeMap::new(),
+@@ -4942,45 +4968,44 @@
+             };
+             let (connect, queue_id, as_gen) = wait_info;
+             {
+-                match backend_xnu_adreno::transport::iokit::wait_fence_raw(
+-                    connect,
+-                    fence_value,
+-                    timeout_ns,
+-                ) {
+-                    Ok(()) => {}
+-                    Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+-                        if status == K_IORETURN_TIMEOUT =>
+-                    {
+-                        return NM_V2_ERR_TIMEOUT;
+-                    }
+-                    Err(_) => {
+-                        if let Ok(mut g) = d.inner.lock() {
+-                            let _ = g.backend.poll_status();
++                // AGXDeviceUserClient::waitFence returns early Timeout while
++                // the recovery gate is closed. Honor the original deadline
++                // without holding the registry mutex or resubmitting the job.
++                let start = std::time::Instant::now();
++                let limit = std::time::Duration::from_nanos(timeout_ns);
++                loop {
++                    let remaining = limit.saturating_sub(start.elapsed());
++                    match backend_xnu_adreno::transport::iokit::wait_fence_raw(
++                        connect, fence_value, remaining.as_nanos() as u64,
++                    ) {
++                        Ok(()) => break,
++                        Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
++                            if status == K_IORETURN_TIMEOUT => {
++                            let left = limit.saturating_sub(start.elapsed());
++                            if left.is_zero() { return NM_V2_ERR_TIMEOUT; }
++                            std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
+                         }
+-                        return NM_V2_ERR_FAULT;
++                        Err(_) => {
++                            if let Ok(mut g) = d.inner.lock() {
++                                if matches!(g.backend.poll_status(), Err(backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. })) {
++                                    g.recovered_through = g.last_submitted_fence;
++                                }
++                            }
++                            return NM_V2_ERR_FAULT;
++                        }
+                     }
+                 }
+                 let Ok(mut g) = d.inner.lock() else {
+                     return NM_V2_ERR_FAULT;
+                 };
+-                // The kernel confirmed that `fence_value` completed.
+-                // Retire completed fences BEFORE returning a newly observed `poll_status()` fault/suspend
+-                // so completed fence leases & `pending_ex_roots` are never stranded across generation bumps.
+-                let poll_err = g.backend.poll_status().is_err();
++                let status = g.backend.poll_status().map(|_| ());
+                 let fence = NmFenceToken::new(
+                     BackendKind::XnuAdreno as u32,
+                     queue_id,
+                     as_gen,
+                     fence_value,
+                 );
+-                g.retire_completed_fences_up_to(fence_value, fence);
+-                g.last_completed_fence = g.last_completed_fence.max(fence.value);
+-                if poll_err {
+-                    return NM_V2_ERR_FAULT;
+-                }
+-                g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+-                g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+-                return NM_V2_OK;
++                return g.finish_wait(fence, status);
+             }
+         }
+ 
+@@ -4996,27 +5021,13 @@
+                 fence_value,
+             );
+             match g.backend.wait(fence, timeout_ns) {
+-                Ok(_) => {}
++                Ok(true) => g.finish_wait(fence, Ok(())),
+                 Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+-                    if status == K_IORETURN_TIMEOUT =>
+-                {
+-                    return NM_V2_ERR_TIMEOUT;
+-                }
+-                Err(
+-                    backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
+-                    | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. },
+-                ) => {
+-                    g.retire_completed_fences_up_to(fence_value, fence);
+-                    g.last_completed_fence = g.last_completed_fence.max(fence.value);
+-                    return NM_V2_ERR_FAULT;
+-                }
+-                Err(_) => return NM_V2_ERR_FAULT,
++                    if status == K_IORETURN_TIMEOUT => NM_V2_ERR_TIMEOUT,
++                Err(e @ (backend_xnu_adreno::XnuAdrenoError::GpuFault { .. }
++                         | backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. })) => g.finish_wait(fence, Err(e)),
++                _ => NM_V2_ERR_FAULT,
+             }
+-            g.retire_completed_fences_up_to(fence_value, fence);
+-            g.last_completed_fence = g.last_completed_fence.max(fence.value);
+-            g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+-            g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+-            NM_V2_OK
+         }
+     })
+ }
+@@ -5102,6 +5113,43 @@
+     use super::*;
+ 
+     #[test]
++    fn recovery_retires_only_confirmed_jobs_and_discards_uncertain_results() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut buf = NmV2ResourceInfo::default();
++        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096,
++            PixelFormat::None as u16, 4096, 1, 4096, 0, &mut buf), NM_V2_OK);
++        let submit = || {
++            let mut batch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++            assert_eq!(nm_v2_batch_blit_fill_buffer(batch, buf.token_id, buf.token_generation,
++                buf.token_kind, buf.token_flags, 0, 256, 42), NM_V2_OK);
++            let mut fence = 0;
++            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++            nm_v2_batch_destroy(batch);
++            fence
++        };
++        let first = submit();
++        let second = submit();
++        {
++            let mut g = unsafe { &*dev }.inner.lock().unwrap();
++            let token = g.submitted_fences[&first];
++            let event = backend_xnu_adreno::XnuAdrenoError::GpuSuspended { suspends_before: 0, suspends_after: 1 };
++            assert_eq!(g.finish_wait(token, Err(event)), NM_V2_ERR_RECOVERED);
++            assert_eq!(g.lifecycle.inflight_count(), 1);
++            assert!(g.submitted_fences.contains_key(&second));
++        }
++        assert_eq!(nm_v2_wait_fence(dev, second, 1000000), NM_V2_ERR_RECOVERED);
++        let next = submit();
++        assert_eq!(nm_v2_wait_fence(dev, next, 1000000), NM_V2_OK);
++        let mut stats = NmV2MemoryStats::default();
++        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
++        assert_eq!(stats.inflight_batches, 0);
++        assert_eq!(nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
+     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -22,6 +22,7 @@
+     NM_V2_ERR_UNSUPPORTED = -5,
+     NM_V2_ERR_FAULT       = -6,
+     NM_V2_ERR_TIMEOUT     = -10,
++    NM_V2_ERR_RECOVERED   = -11, // Fence retired during GPU recovery; discard results.
+     NM_V2_ERR_PANIC       = -99,
+ };
+ 
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10629,7 +10629,7 @@
+                     int32_t segWaitRc = NM_V2_OK;
+                     if (segFence != 0) {
+                         segWaitRc = nm_v2_wait_fence(st->_dev, segFence, 5000000000ULL);
+-                        if (segWaitRc != NM_V2_OK) {
++                        if (segWaitRc != NM_V2_OK && segWaitRc != NM_V2_ERR_RECOVERED) {
+                             segRetired = NO;
+                             allSubmittedFencesRetired = NO;
+                         }
+@@ -10641,7 +10641,7 @@
+                     BOOL wbOk = YES;
+                     if (segResHeld) {
+                         wbOk = [st _finalizeShadowEntriesAfterRetire:mergedSegSyncs
+-                                                            commitOk:(crc == NM_V2_OK)
++                                                            commitOk:(crc == NM_V2_OK && segWaitRc == NM_V2_OK)
+                                                         fenceRetired:segRetired
+                                                             outError:&wbErr];
+                     }
+@@ -10657,7 +10657,7 @@
+                         }
+                         break;
+                     }
+-                    if (!segRetired) {
++                    if (segWaitRc != NM_V2_OK) {
+                         commitRc = segWaitRc;
+                         hasExistingError = YES;
+                         @synchronized(self) {
+@@ -10923,7 +10923,7 @@
+         BOOL allRetired = allSubmittedFencesRetired;
+         if (submittedFence != 0 && st && st->_dev) {
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, 5000000000ULL);
+-            const BOOL tailRetired = (wrc == NM_V2_OK);
++            const BOOL tailRetired = (wrc == NM_V2_OK || wrc == NM_V2_ERR_RECOVERED);
+             allRetired = (allSubmittedFencesRetired && tailRetired);
+             finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                 ? NM_V2_ERR_TIMEOUT
+@@ -10936,7 +10936,7 @@
+         if (tailReservationsHeld && st && mergedTailShadowSyncs.count > 0) {
+             NSError *wbErr = nil;
+             const BOOL wbOk = [st _finalizeShadowEntriesAfterRetire:mergedTailShadowSyncs
+-                                                           commitOk:tailCommitOk
++                                                           commitOk:(tailCommitOk && finalRc == NM_V2_OK)
+                                                        fenceRetired:allRetired
+                                                            outError:&wbErr];
+             if (finalRc == NM_V2_OK && tailCommitOk && allRetired && !wbOk) {
+@@ -10984,7 +10984,7 @@
+         if (st->_completionQueue) {
+             dispatch_async(st->_completionQueue, ^{
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, 5000000000ULL);
+-                const BOOL tailRetired = (wrc == NM_V2_OK);
++                const BOOL tailRetired = (wrc == NM_V2_OK || wrc == NM_V2_ERR_RECOVERED);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT
+                     : ((commitRc != NM_V2_OK) ? commitRc : wrc);
+@@ -10998,7 +10998,7 @@
+             });
+         } else {
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, 5000000000ULL);
+-            const BOOL tailRetired = (wrc == NM_V2_OK);
++            const BOOL tailRetired = (wrc == NM_V2_OK || wrc == NM_V2_ERR_RECOVERED);
+             const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                 ? NM_V2_ERR_TIMEOUT
+                 : ((commitRc != NM_V2_OK) ? commitRc : wrc);

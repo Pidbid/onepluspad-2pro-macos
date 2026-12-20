@@ -27,7 +27,7 @@ status=0
 "$out/$host/verify" "$out/runtime_examples.air" absent_entry "$out/absent.ir3" || status=$?
 test "$status" -eq 3
 test ! -e "$out/absent.ir3"
-for entry in scale_and_offset colored_vertex colored_fragment; do
+for entry in scale_and_offset colored_vertex colored_fragment invert_texels; do
     code="$out/$entry.ir3"
     "$out/$host/verify" "$out/runtime_examples.air" "$entry" "$code"
     "$out/$host/verify" "$out/runtime_examples.metallib" "$entry" "$out/$entry.dynamic.ir3"
@@ -36,6 +36,35 @@ for entry in scale_and_offset colored_vertex colored_fragment; do
     grep -Eq '[[:space:])]end$' "$code.txt"
     if grep -Ei 'unknown|invalid|\?\?\?' "$code.txt"; then exit 1; fi
 done
+"$out/$host/verify" "$out/runtime_examples.metallib" exchange_waves "$out/barrier.ir3"
+"$out/$host/verify" "$out/runtime_examples.metallib" exchange_waves_wide "$out/barrier-wide.ir3"
+"$out/$host/verify" "$out/runtime_examples.metallib" solid_fragment "$out/solid.ir3"
+"$out/$host/verify" "$out/runtime_examples.metallib" sampled_fragment "$out/sampled.ir3"
+"$out/$host/verify" "$out/runtime_examples.metallib" feedback_fragment "$out/feedback.ir3"
+# MPS links float functions from libraries that also declare bfloat helpers.
+{ cat "$fixture"; printf '\ndeclare bfloat @bf_helper(<4 x bfloat>)\n'; } | "$compiler" -o "$out/mixed.air" -
+"$out/$host/verify" "$out/mixed.air" scale_and_offset "$out/mixed.ir3"
+cmp "$out/scale_and_offset.ir3" "$out/mixed.ir3"
+# The vector PHI is planned before constant branches are pruned. The dead
+# variant must compile identically; a live BF16 edge must not become half.
+for enabled in false true; do
+    sed "/^define void @scale_and_offset(/a\\
+  br i1 $enabled, label %bf, label %normal\\
+ bf:\\
+  br label %merge\\
+ merge:\\
+  %values = phi <4 x bfloat> [ undef, %bf ]\\
+  %lane = extractelement <4 x bfloat> %values, i32 0\\
+  %wide = fpext bfloat %lane to float\\
+  store float %wide, ptr addrspace(1) %1, align 4\\
+  ret void\\
+ normal:
+" "$fixture" | "$compiler" -o "$out/bf-$enabled.air" -
+done
+"$out/$host/verify" "$out/bf-false.air" scale_and_offset "$out/dead.ir3"
+cmp "$out/scale_and_offset.ir3" "$out/dead.ir3"
+if "$out/$host/verify" "$out/bf-true.air" scale_and_offset "$out/live.ir3" 2>"$out/live.err"; then exit 1; fi
+grep -F 'BF16' "$out/live.err"
 # The pinned vertex program has a padded binary, unlike the compute and fragment cases.
 test "$(wc -c < "$out/colored_vertex.ir3.bin")" -gt "$(wc -c < "$out/colored_vertex.ir3")"
 for op in 'ldib\..*base0 .*, 0$' 'ldc\..*, 2$' 'mad\.f32 ' 'stib\..*base0 .*, 1$'; do

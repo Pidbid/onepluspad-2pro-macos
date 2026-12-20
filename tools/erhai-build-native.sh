@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Build a separate arm64e test bundle; never touch the installed GPU plugin.
 # OUT must be a fresh directory, AIR the result of tools/erhai-build-air.py.
+# --probe-only isolates the principal class when MPS loads the installed driver.
 set -euo pipefail
 : "${AIR:?}" "${OUT:?}"
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --probe-only ) ]]; then
+    echo "usage: $0 [--probe-only]" >&2
+    exit 2
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 air=$(cd "$AIR" && pwd)
 source_dir="$root/userland/metal/Adreno830"
@@ -30,8 +35,11 @@ PY
 RUSTFLAGS='-D warnings -Zpointer-authentication=+calls,+return-addresses,+intrinsics,+indirect-gotos,+auth-traps' \
     cargo build --release --locked --target "$out/$triple.json" -Zjson-target-spec \
     -Zbuild-std=std,panic_unwind -p native-metal-v2-ffi
-flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include)
+flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include -I"$source_dir")
 objc=objc/NativeAdrenoMetalV2
+if [[ ${1:-} == --probe-only ]]; then
+    flags+=(-DNativeAdrenoMetalDevice=ErhaiProbeDevice)
+fi
 xcrun clang++ "${flags[@]}" -std=c++17 -fobjc-arc -fblocks -c "$objc/NativeAdrenoMetalV2.mm" -o "$out/frontend.o"
 flags+=(-std=c++20 -Wall -Wextra -Icpp/pm4-a830/include -Icpp/pm4-a740/include
         -Icpp/pm4-a740/third_party/mesa-registers/generated -I"$root/drivers/soc/gpu/Sm8750Gpu/adreno830")
@@ -45,6 +53,9 @@ bundle="$out/NativeAdrenoMetal.bundle"
 mac="$bundle/Contents/MacOS"
 mkdir -p "$mac"
 cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
+if [[ ${1:-} == --probe-only ]]; then
+    plutil -replace NSPrincipalClass -string ErhaiProbeDevice "$bundle/Contents/Info.plist"
+fi
 plugin="$mac/NativeAdrenoMetal"
 xcrun clang++ -target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -bundle -Wl,-dead_strip \
     -F"$SDKROOT/System/Library/PrivateFrameworks" "${objects[@]}" \
@@ -59,5 +70,5 @@ codesign --verify --strict "$bundle"
 shasum -a 256 "$plugin" | cut -d' ' -f1 > "$out/NativeAdrenoMetal.publish"
 xcrun clang++ -target arm64e-apple-macos26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
     "$root/tools/erhai-a830-probe.mm" -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
-    -o "$out/erhai-a830-probe"
+    -framework MetalPerformanceShadersGraph -framework MetalPerformanceShaders -o "$out/erhai-a830-probe"
 codesign --verify --strict "$out/erhai-a830-probe"

@@ -1,0 +1,117 @@
+SPDX-License-Identifier: MIT
+Use register MRT outputs, preserve local GEP offsets through loops and resolve visible helpers in the calling graph.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3430,6 +3430,7 @@
+     }
+ 
+     const AirFunction *cur_fn_ = nullptr;
++    const StitchGraphDef *active_graph_ = nullptr;
+ 
+     bool lower_intrinsic_call(const std::string &name,
+                               const AirInst &inst,
+@@ -5318,6 +5319,22 @@
+                     // Direct external / MTLLinkedFunctions / MTLFunctionStitchingGraph call
+                     const std::string lookup_name = callee->name;
+                     const std::string stripped = strip_vis_suffix(lookup_name);
++                    // A stitched node can itself call a visible helper from its
++                    // descriptor. Keep graph-local specializations out of other graphs.
++                    if (active_graph_) {
++                        auto it = active_graph_->functions.find(stripped);
++                        if (it != active_graph_->functions.end() && it->second.module) {
++                            const auto &target = it->second;
++                            const auto *fn = target.module->find_function_by_name(target.entry_name);
++                            if (fn && !fn->is_declaration) {
++                                AirVal sub_ret;
++                                if (!inline_call_target(*target.module, *fn, cargs, inst.type_id, sub_ret,
++                                                        &target.func_constants)) return false;
++                                if (inst.value_id) vals[inst.value_id] = std::move(sub_ret);
++                                return true;
++                            }
++                        }
++                    }
+                     auto lit = opts_.linked_functions.find(lookup_name);
+                     if (lit == opts_.linked_functions.end() && stripped != lookup_name) {
+                         lit = opts_.linked_functions.find(stripped);
+@@ -5809,9 +5826,12 @@
+                     nargs.insert(nargs.begin(), std::move(result));
+                 }
+                 const AirModule *saved_m = cur_mod_;
++                const auto *saved_graph = active_graph_;
++                active_graph_ = &graph;
+                 cur_mod_ = cmod;
+                 const bool ok = inline_call_target(*cmod, *cfn, nargs, fn_ret_tid, rval, cfcs);
+                 cur_mod_ = saved_m;
++                active_graph_ = saved_graph;
+                 if (!ok) return false;
+                 if (sret != UINT32_MAX) rval = std::move(nargs.front());
+                 res_mods[ni] = cmod;
+@@ -6722,7 +6742,7 @@
+             uint32_t bit_size = 32;
+         };
+         std::unordered_map<uint32_t, ConstScalar> xbb_const_scalar;
+-        std::unordered_map<uint32_t, uint32_t> xbb_array_offsets;
++        std::unordered_map<uint32_t, uint32_t> xbb_pointer_offsets;
+         std::unordered_map<uint32_t, PhiConstState> phi_const_state;
+ 
+         auto emit_edge_copies = [&](uint32_t from_bb, uint32_t to_bb,
+@@ -6881,9 +6901,9 @@
+                 }
+                 AirVal av;
+                 if (load_from_slot(vid, cross_bb_spills[vid], av)) {
+-                    if (av.is_ptr && av.ptr.buffer_array_count) {
+-                        auto it = xbb_array_offsets.find(vid);
+-                        if (it != xbb_array_offsets.end()) av.ptr.byte_offset = nir_imm_int(&b_, it->second);
++                    if (av.is_ptr && (av.ptr.buffer_array_count || av.ptr.kind == PtrKind::LocalAlloca)) {
++                        auto it = xbb_pointer_offsets.find(vid);
++                        if (it != xbb_pointer_offsets.end()) av.ptr.byte_offset = nir_imm_int(&b_, it->second);
+                     }
+                     bb_vals[vid] = std::move(av);
+                 }
+@@ -7020,10 +7040,10 @@
+                     if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
+                         const AirVal &dv = bb_vals[inst.value_id];
+                         if (!store_to_slot(inst.value_id, sit->second, dv)) return false;
+-                        if (dv.is_ptr && dv.ptr.buffer_array_count) {
++                        if (dv.is_ptr && (dv.ptr.buffer_array_count || dv.ptr.kind == PtrKind::LocalAlloca)) {
+                             uint64_t byte_offset = 0;
+                             if (eval_const_u64(dv.ptr.byte_offset, byte_offset) && byte_offset <= UINT32_MAX)
+-                                xbb_array_offsets[inst.value_id] = static_cast<uint32_t>(byte_offset);
++                                xbb_pointer_offsets[inst.value_id] = static_cast<uint32_t>(byte_offset);
+                         }
+                         if (!sit->second.is_ptr_offset && !sit->second.is_agg && sit->second.var &&
+                             dv.ssa && dv.ssa->num_components == 1) {
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v11+a830-barrier-waves+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v12+a830-register-mrt+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -58,6 +58,7 @@
+     uint32_t chip_id = 0;
+ #ifdef NM_AIR_HAS_MESA
+     struct fd_dev_id dev_id{};
++    struct fd_dev_info device_info{};
+     struct ir3_compiler *ir3 = nullptr;
+ #endif
+ };
+@@ -94,7 +95,12 @@
+     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
+     opts.storage_8bit = false;
+     opts.uche_trap_base = 0x0001fffffffff000ull;
+-    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, info, &opts);
++    // This command ABI carries an MRT register and a half bit, not the
++    // per-component alias.rt mask. Emit constants into the output registers
++    // actually programmed by SP_PS_OUTPUT_REG instead of dropping channels.
++    ctx->device_info = *info;
++    if (is_a830) ctx->device_info.props.has_alias_rt = false;
++    ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->device_info, &opts);
+     if (!ctx->ir3) {
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;

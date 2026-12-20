@@ -1,0 +1,94 @@
+SPDX-License-Identifier: MIT
+Handle 64-bit Metal specializations and read-only client rasters with short or unaligned rows.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -105,6 +105,8 @@
+     else if (s == "ushort" || s == "uint16_t") base = NM_AIR_FC_UINT16;
+     else if (s == "int" || s == "int32_t") base = NM_AIR_FC_INT32;
+     else if (s == "uint" || s == "uint32_t") base = NM_AIR_FC_UINT32;
++    else if (s == "long" || s == "int64_t") base = NM_AIR_FC_INT64;
++    else if (s == "ulong" || s == "uint64_t") base = NM_AIR_FC_UINT64;
+     else if (s == "half") base = NM_AIR_FC_HALF;
+     else if (s == "float") base = NM_AIR_FC_FLOAT;
+     return NM_AIR_FC_MAKE_TYPE(base, comps);
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -114,6 +114,8 @@
+     NM_AIR_FC_UINT32 = 7,
+     NM_AIR_FC_FLOAT  = 8,
+     NM_AIR_FC_HALF   = 9,
++    NM_AIR_FC_INT64  = 10,
++    NM_AIR_FC_UINT64 = 11,
+ } NmAirFuncConstType;
+ 
+ /* Encode/decode optional vector width (2..4) in NmAirFuncConstInfo.type / NmAirFuncConstValue.type
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2252,7 +2252,9 @@
+             out.ssa = nir_load_var(&b_, tmp);
+             return true;
+         }
+-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "load from invalid/untracked pointer origin");
++        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "untracked load in " + cur_fn_->name +
++                    " (pointer kind " + std::to_string(unsigned(ptr.kind)) + ", slot " +
++                    std::to_string(ptr.metal_index) + ")");
+     }
+ 
+     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7238,6 +7238,10 @@
+         case MTLDataTypeUInt2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 2); *outSize = 8;  return YES;
+         case MTLDataTypeUInt3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 3); *outSize = 12; return YES;
+         case MTLDataTypeUInt4:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 4); *outSize = 16; return YES;
++        case MTLDataTypeLong:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT64, 1);  *outSize = 8;  return YES;
++        case MTLDataTypeLong2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_INT64, 2);  *outSize = 16; return YES;
++        case MTLDataTypeULong:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT64, 1); *outSize = 8;  return YES;
++        case MTLDataTypeULong2:  *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT64, 2); *outSize = 16; return YES;
+         case MTLDataTypeHalf:    *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 1);   *outSize = 2;  return YES;
+         case MTLDataTypeHalf2:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 2);   *outSize = 4;  return YES;
+         case MTLDataTypeHalf3:   *outType = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_HALF, 3);   *outSize = 6;  return YES;
+@@ -7310,6 +7314,10 @@
+                 case 4: return MTLDataTypeUInt4;
+                 default: return MTLDataTypeNone;
+             }
++        case NM_AIR_FC_INT64:
++            return comps == 1 ? MTLDataTypeLong : comps == 2 ? MTLDataTypeLong2 : MTLDataTypeNone;
++        case NM_AIR_FC_UINT64:
++            return comps == 1 ? MTLDataTypeULong : comps == 2 ? MTLDataTypeULong2 : MTLDataTypeNone;
+         case NM_AIR_FC_HALF:
+             switch (comps) {
+                 case 1: return MTLDataTypeHalf;
+@@ -17346,7 +17354,30 @@
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)pitch {
+     if (!bytes || !desc || !pitch || offset >= length || !desc.width || !desc.height ||
+-        desc.height > (length - offset) / pitch || (((uintptr_t)bytes + offset) & 63u)) return nil;
++        (uintptr_t)bytes > UINTPTR_MAX - length || pitch > UINT32_MAX ||
++        desc.width > 16384 || desc.height > 16384) return nil;
++    const auto fmt = nm_v2_map_mtl_pixel_format(desc.pixelFormat);
++    const auto cpp = nm_v2_bytes_per_pixel(fmt);
++    if (!cpp || desc.width > pitch / cpp) return nil;
++    const NSUInteger available = length - offset;
++    const NSUInteger row = desc.width * cpp;
++    if ((desc.height - 1) * pitch + row > available) return nil;
++    if (((offset | pitch | (uintptr_t)bytes) & 63u) || desc.height * pitch > available) {
++        // CA supplies immutable glyph/image rasters with 32-byte row alignment
++        // and may omit final padding. A830 sampling needs a 64-byte pitch.
++        // Never detach a GPU write target or a public MTLBuffer texture view.
++        if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 ||
++            desc.sampleCount != 1 || desc.arrayLength != 1 || desc.depth != 1 ||
++            (desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) ||
++            nm_v2_is_depth_stencil_format(fmt)) return nil;
++        MTLTextureDescriptor *raster = [desc copy];
++        raster.storageMode = MTLStorageModeShared;
++        raster.usage = MTLTextureUsageShaderRead | (desc.usage & MTLTextureUsagePixelFormatView);
++        id<MTLTexture> texture = [self newTextureWithDescriptor:raster];
++        [texture replaceRegion:MTLRegionMake2D(0, 0, desc.width, desc.height) mipmapLevel:0
++                     withBytes:(const uint8_t *)bytes + offset bytesPerRow:pitch];
++        return texture;
++    }
+     id<MTLBuffer> buffer = [self newBufferWithBytesNoCopy:bytes length:length
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+     return [buffer newTextureWithDescriptor:desc offset:offset bytesPerRow:pitch];

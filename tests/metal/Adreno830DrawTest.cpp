@@ -107,6 +107,17 @@ int main() {
     assert(stream.regs.at(REG_A6XX_RB_PS_OUTPUT_MASK) == 15);
     printf("Gen8 BGRA8 triangle: %u dwords, %zu distinct registers\n", t.ib.word_count(), stream.regs.size());
 
+    Scene feedback;
+    const auto sc = GRAS_SC_CNTL(A8XX, .single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE);
+    assert(feedback.run(1, &feedback.pass, sizeof feedback.pass, {1, 0, 1}) == NM_EMIT_OK);
+    assert(Stream(feedback.ib).regs.at(sc.reg) == sc.value);
+    feedback.end();
+    feedback.start();
+    assert(Stream(feedback.ib).regs.at(sc.reg) == GRAS_SC_CNTL(A8XX, .single_prim_mode = NO_FLUSH).value);
+    feedback.end();
+    feedback.pass.render_mode = NM_RENDER_MODE_GMEM;
+    assert(feedback.run(1, &feedback.pass, sizeof feedback.pass, {1, 0, 1}) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
     Scene panel;
     auto &color = panel.pass.colors[0];
     auto &target = panel.res[0];
@@ -219,8 +230,18 @@ int main() {
     assert(b.run(51, &pf, sizeof pf) == NM_EMIT_OK);
     NmVertexInputPayload input{.binding_count = 1, .attr_count = 1};
     input.bindings[0] = {.va = b.res[3].gpu_addr.va, .size_bytes = 256, .stride = 16};
-    input.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+    input.attrs[0].vertex_format = NM_VTX_FMT_FLOAT2;
+    input.attrs[0].dst_regid = (15u << 8) | 8u;
     assert(b.run(44, &input, sizeof input) == NM_EMIT_OK);
+    assert(Stream(b.ib).regs.at(REG_A6XX_VFD_DEST_CNTL_INSTR(0)) ==
+           A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 15, .regid = 8).value);
+    input.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+    input.attrs[0].dst_regid = (3u << 8) | 4u;
+    assert(b.run(44, &input, sizeof input) == NM_EMIT_OK);
+    assert(Stream(b.ib).regs.at(REG_A6XX_VFD_DEST_CNTL_INSTR(0)) ==
+           A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 3, .regid = 4).value);
+    input.attrs[0].dst_regid = 16u << 8;
+    assert(b.run(44, &input, sizeof input) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
     assert(b.run(48, nullptr, 0, {0, b.res[4].gpu_addr.va}, 4) == NM_EMIT_OK);
     assert(b.run(49, nullptr, 0, {4, 0, b.res[4].gpu_addr.va, 32}, 4) == NM_EMIT_OK);
     const uint32_t imm = 42;

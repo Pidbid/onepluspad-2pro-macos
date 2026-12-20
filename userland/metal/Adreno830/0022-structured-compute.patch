@@ -1,0 +1,1405 @@
+Adapt the structured DAG emitter and linear SIMD dispatch from UniXNU/NativeMetal
+24d15979cf470f90b312c2c5db42f41a80638e0b for A830. Retain local pointer-offset
+propagation and evaluate branch constants directly (no SCCP dependency).
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -14,6 +14,10 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#ifdef NM_AIR_HAS_MESA
++#include "nir_control_flow.h"
++#endif
++
+ namespace nm::air {
+ 
+ #ifdef NM_AIR_HAS_MESA
+@@ -6871,18 +6875,28 @@
+             bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
+         }
+ 
+-        // Unified block emitter:
+-        //  - dag_mode == true: acyclic top-level DAG with constant propagation across blocks
+-        //  - loop_hdr != UINT32_MAX: structured natural loop L(loop_hdr) with members *loop_members
+-        //    (backedge -> loop_hdr emits continue; exit outside *loop_members emits break!)
+-        //  - irr_loop_mode == true: localized irreducible PC-dispatch nir_loop (exit breaks loop)
+-        auto emit_block = [&](uint32_t bi,
+-                              bool dag_mode,
+-                              uint32_t loop_hdr,
+-                              const std::unordered_set<uint32_t> *loop_members,
+-                              bool irr_loop_mode) -> bool {
+-            // Start block local value map from root args + hoisted allocas + ONLY live spills/PHIs for `bi`.
+-            std::unordered_map<uint32_t, AirVal> bb_vals = vals;
++        // Structured CFG adapted from UniXNU/NativeMetal 24d15979 (BSD-2-Clause-Patent).
++        std::unordered_map<uint32_t, ConstScalar> finalized_const_phis;
++        // Unified block prefix emitter (loads PHIs/spills, lowers all non-terminator instructions,
++        // spills cross-BB defs, and returns the block's terminator instruction if present).
++        auto emit_block_prefix = [&](uint32_t bi,
++                                     bool dag_mode,
++                                     bool irr_loop_mode,
++                                     std::unordered_map<uint32_t, AirVal> &bb_vals,
++                                     const AirInst *&out_term) -> bool {
++            bb_vals = vals;
++            out_term = nullptr;
++            if (dag_mode) {
++                // At top-level DAG (outside all loops), all predecessors of `bi` have already been emitted,
++                // so any constant PHI defined in `bi` is permanently invariant across all dominated loops!
++                for (const auto &inst : fn.blocks[bi].insts) {
++                    if (inst.kind != InstKind::Phi) break;
++                    auto pit = phi_const_state.find(inst.value_id);
++                    if (pit != phi_const_state.end() && pit->second.has_val && !pit->second.dynamic) {
++                        finalized_const_phis[inst.value_id] = ConstScalar{pit->second.val, pit->second.bit_size};
++                    }
++                }
++            }
+             for (uint32_t vid : bb_needed_phis[bi]) {
+                 if (dag_mode) {
+                     auto pit = phi_const_state.find(vid);
+@@ -6895,14 +6909,23 @@
+                         bb_vals[vid] = std::move(av);
+                         continue;
+                     }
++                } else if (!irr_loop_mode) {
++                    auto fit = finalized_const_phis.find(vid);
++                    if (fit != finalized_const_phis.end()) {
++                        AirVal av;
++                        av.type_id = phi_slots[vid].type_id;
++                        av.ssa = (fit->second.bit_size == 1)
++                                     ? nir_imm_bool(&b_, (fit->second.val & 1u) != 0)
++                                     : nir_imm_intN_t(&b_, fit->second.val, fit->second.bit_size);
++                        bb_vals[vid] = std::move(av);
++                        continue;
++                    }
+                 }
+                 AirVal av;
+                 if (load_from_slot(vid, phi_slots[vid], av)) bb_vals[vid] = std::move(av);
+             }
+-            // Unlike phi slots, cross-BB SSA definitions have one producer.
+-            // Proven constants stay constant even in functions with loops.
+             for (uint32_t vid : bb_needed_spills[bi]) {
+-                {
++                if (!irr_loop_mode) {
+                     auto xit = xbb_const_scalar.find(vid);
+                     if (xit != xbb_const_scalar.end()) {
+                         AirVal av;
+@@ -6923,7 +6946,49 @@
+                     bb_vals[vid] = std::move(av);
+                 }
+             }
++            for (const auto &inst : fn.blocks[bi].insts) {
++                if (inst.kind == InstKind::Phi) continue;
++                if (bi == 0 && hoisted_allocas.count(inst.value_id)) continue;
++                if (inst.kind == InstKind::Ret || inst.kind == InstKind::Unreachable ||
++                    inst.kind == InstKind::Br || inst.kind == InstKind::Switch) {
++                    out_term = &inst;
++                    break;
++                }
++                if (!lower_non_term_inst(fn, inst, bb_vals)) return false;
++                if (inst.value_id != 0) {
++                    if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
++                        const AirVal &dv = bb_vals[inst.value_id];
++                        if (!store_to_slot(inst.value_id, sit->second, dv)) return false;
++                        xbb_pointer_offsets.erase(inst.value_id);
++                        if (!irr_loop_mode && dv.is_ptr && (dv.ptr.buffer_array_count || dv.ptr.kind == PtrKind::LocalAlloca)) {
++                            uint64_t byte_offset = 0;
++                            if (eval_const_u64(dv.ptr.byte_offset, byte_offset) && byte_offset <= UINT32_MAX)
++                                xbb_pointer_offsets[inst.value_id] = static_cast<uint32_t>(byte_offset);
++                        }
++                        if (!irr_loop_mode && !sit->second.is_ptr_offset && !sit->second.is_agg && sit->second.var &&
++                            dv.ssa && dv.ssa->num_components == 1) {
++                            uint64_t cv = 0;
++                            if (eval_const_u64(dv.ssa, cv)) {
++                                xbb_const_scalar[inst.value_id] = ConstScalar{cv, dv.ssa->bit_size};
++                            } else {
++                                xbb_const_scalar.erase(inst.value_id);
++                            }
++                        } else {
++                            xbb_const_scalar.erase(inst.value_id);
++                        }
++                    }
++                }
++            }
++            return true;
++        };
+ 
++        auto emit_block_term_pcvar = [&](uint32_t bi,
++                                         const AirInst *term,
++                                         std::unordered_map<uint32_t, AirVal> &bb_vals,
++                                         bool dag_mode,
++                                         uint32_t loop_hdr,
++                                         const std::unordered_set<uint32_t> *loop_members,
++                                         bool irr_loop_mode) -> bool {
+             auto emit_exit = [&]() {
+                 nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
+                 if (loop_hdr != UINT32_MAX || irr_loop_mode) {
+@@ -6933,165 +6998,947 @@
+             auto emit_edge_transition = [&](uint32_t target, bool track_const) -> bool {
+                 if (!emit_edge_copies(bi, target, bb_vals, track_const)) return false;
+                 nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+-                // Note: backedges (target == loop_hdr) intentionally fall through without nir_jump_continue
+-                // (Mesa NIR requires an explicit continue_construct for nir_jump_continue!); every subsequent
+-                // supernode in L(loop_hdr) checks pc == sn.entry != loop_hdr, and the loop tail loops back!
+                 if ((loop_hdr != UINT32_MAX || irr_loop_mode) && loop_members && !loop_members->count(target)) {
+                     nir_jump(&b_, nir_jump_break);
++                } else if (loop_hdr != UINT32_MAX && target == loop_hdr) {
++                    nir_jump(&b_, nir_jump_continue);
+                 }
+                 return true;
+             };
+-
+-            bool terminated = false;
+-            for (const auto &inst : fn.blocks[bi].insts) {
+-                if (inst.kind == InstKind::Phi) continue;
+-                if (bi == 0 && hoisted_allocas.count(inst.value_id)) continue;
+-
+-                if (inst.kind == InstKind::Ret) {
+-                    if (!inst.operands.empty()) {
+-                        AirVal rv = get_val(fn, bb_vals, inst.operands[0]);
+-                        if (has_ret_slot) {
+-                            if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
+-                        } else {
+-                            out_ret = std::move(rv);
+-                        }
++            if (!term) {
++                emit_exit();
++                return true;
++            }
++            if (term->kind == InstKind::Ret) {
++                if (!term->operands.empty()) {
++                    AirVal rv = get_val(fn, bb_vals, term->operands[0]);
++                    if (has_ret_slot) {
++                        if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
++                    } else {
++                        out_ret = std::move(rv);
+                     }
+-                    emit_exit();
+-                    terminated = true;
+-                    break;
+                 }
+-                if (inst.kind == InstKind::Unreachable) {
+-                    emit_exit();
+-                    terminated = true;
+-                    break;
++                emit_exit();
++                return true;
++            }
++            if (term->kind == InstKind::Unreachable) {
++                emit_exit();
++                return true;
++            }
++            if (term->kind == InstKind::Br) {
++                if (!term->br_is_cond) {
++                    if (term->br_true_bb < nbb) {
++                        live_bb[term->br_true_bb] = 1;
++                        if (bb_is_dynamic[bi]) bb_is_dynamic[term->br_true_bb] = 1;
++                    }
++                    return emit_edge_transition(term->br_true_bb, dag_mode);
+                 }
+-                if (inst.kind == InstKind::Br) {
+-                    if (!inst.br_is_cond) {
+-                        if (inst.br_true_bb < nbb) {
+-                            live_bb[inst.br_true_bb] = 1;
+-                            if (bb_is_dynamic[bi]) bb_is_dynamic[inst.br_true_bb] = 1;
+-                        }
+-                        if (!emit_edge_transition(inst.br_true_bb, dag_mode)) return false;
+-                    } else {
+-                        AirVal cond = get_val(fn, bb_vals, inst.br_cond_val);
+-                        nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
+-                        bool const_cond = false;
+-                        if (cond.ssa && eval_const_bool(c1, const_cond)) {
+-                            const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
+-                            if (target < nbb) {
+-                                live_bb[target] = 1;
+-                                if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+-                            }
+-                            if (!emit_edge_transition(target, dag_mode)) return false;
+-                        } else {
+-                            if (inst.br_true_bb < nbb) {
+-                                live_bb[inst.br_true_bb] = 1;
+-                                bb_is_dynamic[inst.br_true_bb] = 1;
+-                            }
+-                            if (inst.br_false_bb < nbb) {
+-                                live_bb[inst.br_false_bb] = 1;
+-                                bb_is_dynamic[inst.br_false_bb] = 1;
+-                            }
+-                            nir_if *bif = nir_push_if(&b_, c1);
+-                            bool ok = emit_edge_transition(inst.br_true_bb, dag_mode);
+-                            nir_push_else(&b_, bif);
+-                            if (ok) ok = emit_edge_transition(inst.br_false_bb, dag_mode);
+-                            nir_pop_if(&b_, bif);
+-                            if (!ok) return false;
+-                        }
++                AirVal cond = get_val(fn, bb_vals, term->br_cond_val);
++                nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
++                bool const_cond = false;
++                bool have_const_cond = eval_const_bool(c1, const_cond);
++                if (have_const_cond) {
++                    const uint32_t target = const_cond ? term->br_true_bb : term->br_false_bb;
++                    if (target < nbb) {
++                        live_bb[target] = 1;
++                        if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                     }
+-                    terminated = true;
+-                    break;
++                    return emit_edge_transition(target, dag_mode);
+                 }
+-                if (inst.kind == InstKind::Switch) {
+-                    AirVal sv = get_val(fn, bb_vals, inst.operands[0]);
+-                    nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
+-                    uint64_t const_sv = 0;
+-                    if (sv.ssa && eval_const_u64(sval, const_sv)) {
+-                        uint32_t target = inst.br_false_bb;
+-                        const uint64_t sm = mask_for_bits(sval->bit_size);
+-                        for (const auto &sc : inst.sw_cases) {
+-                            if ((sc.val & sm) == (const_sv & sm)) {
+-                                target = sc.bb_idx;
+-                                break;
+-                            }
++                if (term->br_true_bb < nbb) {
++                    live_bb[term->br_true_bb] = 1;
++                    bb_is_dynamic[term->br_true_bb] = 1;
++                }
++                if (term->br_false_bb < nbb) {
++                    live_bb[term->br_false_bb] = 1;
++                    bb_is_dynamic[term->br_false_bb] = 1;
++                }
++                nir_if *bif = nir_push_if(&b_, c1);
++                bool ok = emit_edge_transition(term->br_true_bb, dag_mode);
++                nir_push_else(&b_, bif);
++                if (ok) ok = emit_edge_transition(term->br_false_bb, dag_mode);
++                nir_pop_if(&b_, bif);
++                return ok;
++            }
++            if (term->kind == InstKind::Switch) {
++                AirVal sv = get_val(fn, bb_vals, term->operands[0]);
++                nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
++                uint64_t const_sv = 0;
++                bool have_const_sv = eval_const_u64(sval, const_sv);
++                if (have_const_sv) {
++                    uint32_t target = term->br_false_bb;
++                    const uint64_t sm = mask_for_bits(sval->bit_size);
++                    for (const auto &sc : term->sw_cases) {
++                        if ((sc.val & sm) == (const_sv & sm)) {
++                            target = sc.bb_idx;
++                            break;
+                         }
+-                        if (target < nbb) {
+-                            live_bb[target] = 1;
+-                            if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+-                        }
+-                        if (!emit_edge_transition(target, dag_mode)) return false;
+-                    } else {
+-                        std::vector<nir_if *> sw_ifs;
+-                        bool ok = true;
+-                        for (const auto &sc : inst.sw_cases) {
+-                            if (sc.bb_idx < nbb) {
+-                                live_bb[sc.bb_idx] = 1;
+-                                bb_is_dynamic[sc.bb_idx] = 1;
+-                            }
+-                            nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
+-                            sw_ifs.push_back(sif);
+-                            if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
+-                            nir_push_else(&b_, sif);
+-                        }
+-                        if (inst.br_false_bb < nbb) {
+-                            live_bb[inst.br_false_bb] = 1;
+-                            bb_is_dynamic[inst.br_false_bb] = 1;
+-                        }
+-                        if (ok) ok = emit_edge_transition(inst.br_false_bb, dag_mode);
+-                        for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
+-                            nir_pop_if(&b_, *it);
+-                        }
+-                        if (!ok) return false;
+                     }
+-                    terminated = true;
+-                    break;
++                    if (target < nbb) {
++                        live_bb[target] = 1;
++                        if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
++                    }
++                    return emit_edge_transition(target, dag_mode);
+                 }
++                std::vector<nir_if *> sw_ifs;
++                bool ok = true;
++                for (const auto &sc : term->sw_cases) {
++                    if (sc.bb_idx < nbb) {
++                        live_bb[sc.bb_idx] = 1;
++                        bb_is_dynamic[sc.bb_idx] = 1;
++                    }
++                    nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
++                    sw_ifs.push_back(sif);
++                    if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
++                    nir_push_else(&b_, sif);
++                }
++                if (term->br_false_bb < nbb) {
++                    live_bb[term->br_false_bb] = 1;
++                    bb_is_dynamic[term->br_false_bb] = 1;
++                }
++                if (ok) ok = emit_edge_transition(term->br_false_bb, dag_mode);
++                for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
++                    nir_pop_if(&b_, *it);
++                }
++                return ok;
++            }
++            emit_exit();
++            return true;
++        };
+ 
+-                if (!lower_non_term_inst(fn, inst, bb_vals)) return false;
++        // Unified block emitter (pc_var mode):
++        auto emit_block = [&](uint32_t bi,
++                              bool dag_mode,
++                              uint32_t loop_hdr,
++                              const std::unordered_set<uint32_t> *loop_members,
++                              bool irr_loop_mode) -> bool {
++            std::unordered_map<uint32_t, AirVal> bb_vals;
++            const AirInst *term = nullptr;
++            if (!emit_block_prefix(bi, dag_mode, irr_loop_mode, bb_vals, term)) return false;
++            return emit_block_term_pcvar(bi, term, bb_vals, dag_mode, loop_hdr, loop_members, irr_loop_mode);
++        };
+ 
+-                // Spill cross-BB definitions immediately after computing them.
+-                if (inst.value_id != 0) {
+-                    if (auto sit = cross_bb_spills.find(inst.value_id); sit != cross_bb_spills.end()) {
+-                        const AirVal &dv = bb_vals[inst.value_id];
+-                        if (!store_to_slot(inst.value_id, sit->second, dv)) return false;
+-                        if (dv.is_ptr && (dv.ptr.buffer_array_count || dv.ptr.kind == PtrKind::LocalAlloca)) {
+-                            uint64_t byte_offset = 0;
+-                            if (eval_const_u64(dv.ptr.byte_offset, byte_offset) && byte_offset <= UINT32_MAX)
+-                                xbb_pointer_offsets[inst.value_id] = static_cast<uint32_t>(byte_offset);
++        // Post-dominator-driven structured DAG emitter:
++        // Replaces flat `if (pc_var == K)` state-machine dispatch with true nested
++        // `nir_push_if / nir_push_else` control flow and direct single-successor fallthrough,
++        // eliminating hundreds of `cmps.s.eq` + `sel.b32` state checks and collapsing live ranges
++        // so complex CS/FS shaders achieve full register efficiency & wave occupancy.
++        struct DagSuperNode {
++            uint32_t entry = 0;
++            bool is_loop = false;
++        };
++        auto emit_structured_dag =
++            [&](const std::vector<DagSuperNode> &snodes,
++                const std::unordered_map<uint32_t, uint32_t> &bb_to_sn,
++                const std::vector<std::vector<uint32_t>> &sn_succs,
++                const std::vector<uint32_t> &sn_topo,
++                const std::unordered_set<uint32_t> *region_set,
++                uint32_t loop_hdr,
++                uint32_t region_entry,
++                const std::function<bool(uint32_t)> &emit_child_loop,
++                const std::function<const std::unordered_set<uint32_t> &(uint32_t)> *get_loop_members) -> bool {
++            const uint32_t nsn = static_cast<uint32_t>(snodes.size());
++            const uint32_t EXIT = nsn;
++            const bool top_level_dag = (loop_hdr == UINT32_MAX);
++            auto entry_it = bb_to_sn.find(region_entry);
++            if (nsn == 0u || entry_it == bb_to_sn.end()) return true;
++
++            std::vector<std::vector<uint32_t>> sn_preds(nsn);
++            for (uint32_t u = 0u; u < nsn; ++u) {
++                for (uint32_t v : sn_succs[u]) {
++                    sn_preds[v].push_back(u);
++                }
++            }
++
++            std::vector<uint8_t> sn_has_ext_exit(nsn, 0);
++            std::vector<uint8_t> sn_has_bypass(nsn, 0);
++            auto inspect_bb = [&](uint32_t u, uint32_t bi, const std::unordered_set<uint32_t> *child_set) {
++                bool saw_term = false;
++                for (const auto &inst : fn.blocks[bi].insts) {
++                    if (inst.kind == InstKind::Ret || inst.kind == InstKind::Unreachable) {
++                        saw_term = true;
++                        sn_has_ext_exit[u] = 1;
++                        if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
++                        break;
++                    }
++                    if (inst.kind == InstKind::Br || inst.kind == InstKind::Switch) {
++                        saw_term = true;
++                        break;
++                    }
++                }
++                if (!saw_term) {
++                    sn_has_ext_exit[u] = 1;
++                    if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
++                }
++                for (uint32_t t : cfg_succs[bi]) {
++                    if (child_set && child_set->count(t)) continue;
++                    if (loop_hdr != UINT32_MAX && t == loop_hdr) {
++                        sn_has_ext_exit[u] = 1;
++                        if (child_set != nullptr) sn_has_bypass[u] = 1;
++                    } else if (region_set && !region_set->count(t)) {
++                        sn_has_ext_exit[u] = 1;
++                        if (child_set != nullptr) sn_has_bypass[u] = 1;
++                    } else if (!bb_to_sn.count(t)) {
++                        sn_has_ext_exit[u] = 1;
++                        if (top_level_dag || child_set != nullptr) sn_has_bypass[u] = 1;
++                    }
++                }
++            };
++            for (uint32_t u = 0u; u < nsn; ++u) {
++                if (snodes[u].is_loop && get_loop_members) {
++                    const auto &cset = (*get_loop_members)(snodes[u].entry);
++                    for (uint32_t bi : cset) inspect_bb(u, bi, &cset);
++                } else {
++                    inspect_bb(u, snodes[u].entry, nullptr);
++                }
++            }
++
++            // Immediate post-dominator tree over DAG supernodes + virtual EXIT node.
++            std::vector<uint32_t> ipdom(nsn + 1u, EXIT);
++            std::vector<uint32_t> pdom_depth(nsn + 1u, 0u);
++            auto pdom_lca = [&](uint32_t a, uint32_t b) -> uint32_t {
++                while (a != b) {
++                    if (pdom_depth[a] > pdom_depth[b]) a = ipdom[a];
++                    else if (pdom_depth[b] > pdom_depth[a]) b = ipdom[b];
++                    else { a = ipdom[a]; b = ipdom[b]; }
++                }
++                return a;
++            };
++            for (size_t ri = sn_topo.size(); ri > 0u; --ri) {
++                const uint32_t u = sn_topo[ri - 1u];
++                uint32_t d = UINT32_MAX;
++                for (uint32_t v : sn_succs[u]) {
++                    d = (d == UINT32_MAX) ? v : pdom_lca(d, v);
++                }
++                if (sn_has_bypass[u] || d == UINT32_MAX) {
++                    d = (d == UINT32_MAX) ? EXIT : pdom_lca(d, EXIT);
++                }
++                ipdom[u] = d;
++                pdom_depth[u] = pdom_depth[d] + 1u;
++            }
++
++            auto collect_sub = [&](uint32_t start, uint32_t stop) -> std::unordered_set<uint32_t> {
++                std::unordered_set<uint32_t> sub;
++                if (start == stop || start >= nsn) return sub;
++                std::vector<uint32_t> q;
++                q.push_back(start);
++                sub.insert(start);
++                for (size_t qi = 0; qi < q.size(); ++qi) {
++                    const uint32_t cur = q[qi];
++                    for (uint32_t v : sn_succs[cur]) {
++                        if (v == stop || v >= nsn) continue;
++                        if (sub.insert(v).second) q.push_back(v);
++                    }
++                }
++                return sub;
++            };
++
++
++            auto is_dup_leaf = [&](uint32_t x, uint32_t stop) -> bool {
++                if (x >= nsn || snodes[x].is_loop) return false;
++                if (sn_has_bypass[x]) return false;
++                if (!sn_succs[x].empty()) {
++                    if (stop == EXIT ||
++                        sn_succs[x].size() != 1u || sn_succs[x][0] != stop) {
++                        return false;
++                    }
++                }
++                const auto &insts = fn.blocks[snodes[x].entry].insts;
++                if (insts.size() > 24u) return false;
++                size_t non_phi = 0u;
++                for (const auto &ins : insts) {
++                    if (ins.kind != InstKind::Phi) ++non_phi;
++                }
++                return non_phi <= 12u;
++            };
++
++            auto is_clean_single_entry = [&](uint32_t start, uint32_t stop, uint32_t parent_u,
++                                             const std::unordered_set<uint32_t> &sub) -> bool {
++                if (sub.empty()) return true;
++                if (!is_dup_leaf(start, stop)) {
++                    if (sn_preds[start].size() != 1u || sn_preds[start][0] != parent_u) return false;
++                }
++                for (uint32_t x : sub) {
++                    if (stop != EXIT && sn_has_bypass[x]) return false;
++                    if (x == start || is_dup_leaf(x, stop)) continue;
++                    for (uint32_t p : sn_preds[x]) {
++                        if (!sub.count(p)) return false;
++                    }
++                }
++                return true;
++            };
++
++            auto is_clean_bounded_region = [&](uint32_t start, uint32_t m_stop) -> bool {
++                if (m_stop == EXIT || m_stop >= nsn || start == m_stop) return false;
++                if (sn_has_bypass[start]) return false;
++                const auto reg = collect_sub(start, m_stop);
++                for (uint32_t x : reg) {
++                    if (sn_has_bypass[x]) return false;
++                    if (x == start) continue;
++                    for (uint32_t p : sn_preds[x]) {
++                        if (!reg.count(p)) return false;
++                    }
++                }
++                return true;
++            };
++
++            auto map_bb_to_sn = [&](uint32_t t_bb) -> uint32_t {
++                if (loop_hdr != UINT32_MAX && t_bb == loop_hdr) return EXIT;
++                if (region_set && !region_set->count(t_bb)) return EXIT;
++                auto it = bb_to_sn.find(t_bb);
++                return (it != bb_to_sn.end()) ? it->second : EXIT;
++            };
++
++            std::function<bool(uint32_t, uint32_t, bool)> emit_range;
++
++            auto emit_pcvar_fallback_tail = [&](uint32_t u_start, uint32_t stop_sn) -> bool {
++                const auto sub = collect_sub(u_start, stop_sn);
++                std::vector<uint32_t> sub_topo;
++                sub_topo.reserve(sub.size());
++                for (uint32_t sni : sn_topo) {
++                    if (sni == u_start || !sub.count(sni)) continue;
++                    sub_topo.push_back(sni);
++                }
++                std::unordered_set<uint32_t> emitted;
++                emitted.reserve(sub_topo.size());
++                for (size_t idx = 0; idx < sub_topo.size(); ++idx) {
++                    const uint32_t sni = sub_topo[idx];
++                    if (emitted.count(sni)) continue;
++                    const DagSuperNode &sn = snodes[sni];
++                    if (!live_bb[sn.entry]) continue;
++
++                    // Single-entry structured resumption: if all remaining un-emitted nodes in
++                    // sub_topo after `sni` can ONLY be entered through `sni` (no bypass edge
++                    // from any already-emitted or external node), resume full structured
++                    // `emit_range` inside a single `if (pc == sn.entry)` guard!
++                    if (idx + 1u < sub_topo.size()) {
++                        std::unordered_set<uint32_t> rem_set;
++                        rem_set.reserve(sub_topo.size() - idx - 1u);
++                        for (size_t j = idx + 1u; j < sub_topo.size(); ++j) {
++                            if (!emitted.count(sub_topo[j])) rem_set.insert(sub_topo[j]);
++                        }
++                        bool can_resume = !rem_set.empty();
++                        for (uint32_t rx : rem_set) {
++                            for (uint32_t p : sn_preds[rx]) {
++                                if (p != sni && !rem_set.count(p)) {
++                                    can_resume = false;
++                                    break;
++                                }
++                            }
++                            if (!can_resume) break;
++                        }
++                        if (can_resume) {
++                            const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
++                            if (dyn) ++dynamic_cf_depth_;
++                            nir_if *nif = nir_push_if(
++                                &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
++                            bool ok = emit_range(sni, stop_sn, false);
++                            nir_pop_if(&b_, nif);
++                            if (dyn) --dynamic_cf_depth_;
++                            return ok;
++                        }
++
++                        // Sub-hammock structured resumption: when a shared merge/tail node `h_stop`
++                        // (e.g. loop latch or early-out target reachable from `u_start`) blocked
++                        // full-suffix resumption, still emit the closed single-entry hammock
++                        // `[sni .. h_stop)` with full structured `emit_range` and store `pc_var = h_stop`
++                        // strictly on edges transitioning to `h_stop`!
++                        {
++                            auto try_hammock_stop = [&](uint32_t h_stop,
++                                                        std::unordered_set<uint32_t> &out_h) -> bool {
++                                if (h_stop == EXIT || h_stop >= nsn || h_stop == sni) return false;
++                                if (h_stop != stop_sn && !sub.count(h_stop)) return false;
++                                auto h = collect_sub(sni, h_stop);
++                                if (h.size() < 2u) return false;
++                                for (uint32_t x : h) {
++                                    if (emitted.count(x) || !sub.count(x)) return false;
++                                    if (sn_has_bypass[x]) return false;
++                                    if (x != sni) {
++                                        for (uint32_t p : sn_preds[x]) {
++                                            if (!h.count(p)) return false;
++                                        }
++                                    }
++                                    for (uint32_t v : sn_succs[x]) {
++                                        if (v != h_stop && !h.count(v)) return false;
++                                    }
++                                }
++                                out_h = std::move(h);
++                                return true;
++                            };
++
++                            std::vector<uint32_t> cand_stops;
++                            // 1) Earliest reachable node in sub_topo with an external predecessor.
++                            const auto reach_all = collect_sub(sni, stop_sn);
++                            for (size_t j = idx + 1u; j < sub_topo.size(); ++j) {
++                                const uint32_t cj = sub_topo[j];
++                                if (emitted.count(cj) || !reach_all.count(cj)) continue;
++                                bool has_ext_pred = false;
++                                for (uint32_t p : sn_preds[cj]) {
++                                    if (!reach_all.count(p)) {
++                                        has_ext_pred = true;
++                                        break;
++                                    }
++                                }
++                                if (has_ext_pred) {
++                                    cand_stops.push_back(cj);
++                                    break;
++                                }
++                            }
++                            // 2) Walk ipdom chain from sni inside sub.
++                            for (uint32_t cur = ipdom[sni];
++                                 cur != EXIT && cur != stop_sn && cur < nsn;
++                                 cur = ipdom[cur]) {
++                                if (sub.count(cur)) cand_stops.push_back(cur);
++                            }
++
++                            uint32_t chosen_stop = UINT32_MAX;
++                            std::unordered_set<uint32_t> chosen_h;
++                            for (uint32_t cs : cand_stops) {
++                                std::unordered_set<uint32_t> h;
++                                if (try_hammock_stop(cs, h) && h.size() > chosen_h.size()) {
++                                    chosen_stop = cs;
++                                    chosen_h = std::move(h);
++                                }
++                            }
++                            if (chosen_stop != UINT32_MAX) {
++                                const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
++                                if (dyn) ++dynamic_cf_depth_;
++                                nir_if *nif = nir_push_if(
++                                    &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
++                                bool ok = emit_range(sni, chosen_stop, /*store_pc_on_stop=*/true);
++                                nir_pop_if(&b_, nif);
++                                if (dyn) --dynamic_cf_depth_;
++                                if (!ok) return false;
++                                for (uint32_t x : chosen_h) emitted.insert(x);
++                                continue;
++                            }
++                        }
++                    }
++
++                    const bool dyn = top_level_dag && (bb_is_dynamic[sn.entry] != 0);
++                    if (dyn) ++dynamic_cf_depth_;
++                    nir_if *nif = nir_push_if(
++                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
++                    bool ok = true;
++                    if (!sn.is_loop) {
++                        ok = emit_block(sn.entry, top_level_dag, loop_hdr, region_set, false);
++                    } else {
++                        ok = emit_child_loop(sn.entry);
++                    }
++                    nir_pop_if(&b_, nif);
++                    if (dyn) --dynamic_cf_depth_;
++                    if (!ok) return false;
++                    emitted.insert(sni);
++                }
++                return true;
++            };
++
++            emit_range =
++                [&](uint32_t u, uint32_t stop, bool store_pc_on_stop) -> bool {
++                auto mark_stop_pc = [&]() {
++                    if (store_pc_on_stop && stop != EXIT && stop < nsn) {
++                        nir_store_var(&b_, pc_var,
++                                      nir_imm_int(&b_, static_cast<int>(snodes[stop].entry)), 1);
++                    }
++                };
++                while (u != stop && u != EXIT) {
++                    const DagSuperNode &sn = snodes[u];
++                    live_bb[sn.entry] = 1;
++                    if (sn.is_loop) {
++                        if (!emit_child_loop(sn.entry)) return false;
++                        if (!sn_has_ext_exit[u] && sn_succs[u].size() == 1u) {
++                            const uint32_t ex = sn_succs[u][0];
++                            if (ex == stop) {
++                                mark_stop_pc();
++                                return true;
++                            }
++                            if ((sn_preds[ex].size() == 1u && sn_preds[ex][0] == u) ||
++                                is_dup_leaf(ex, stop)) {
++                                u = ex;
++                                continue;
++                            }
+                         }
+-                        if (!sit->second.is_ptr_offset && !sit->second.is_agg && sit->second.var &&
+-                            dv.ssa && dv.ssa->num_components == 1) {
+-                            uint64_t cv = 0;
+-                            if (eval_const_u64(dv.ssa, cv)) {
+-                                xbb_const_scalar[inst.value_id] = ConstScalar{cv, dv.ssa->bit_size};
++                        if (sn_succs[u].empty()) return true;
++                        const uint32_t lm = ipdom[u];
++                        if (lm != EXIT && lm != stop && pdom_depth[lm] >= pdom_depth[stop] &&
++                            is_clean_bounded_region(u, lm)) {
++                            if (!emit_pcvar_fallback_tail(u, lm)) return false;
++                            u = lm;
++                            continue;
++                        }
++                        return emit_pcvar_fallback_tail(u, stop);
++                    }
++
++                    const uint32_t bi = sn.entry;
++                    std::unordered_map<uint32_t, AirVal> bb_vals;
++                    const AirInst *term = nullptr;
++                    if (!emit_block_prefix(bi, top_level_dag, false, bb_vals, term)) return false;
++
++                    auto emit_exit_local = [&]() {
++                        nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
++                        if (loop_hdr != UINT32_MAX) {
++                            nir_jump(&b_, nir_jump_break);
++                        }
++                    };
++
++                    if (!term || term->kind == InstKind::Ret || term->kind == InstKind::Unreachable) {
++                        if (term && term->kind == InstKind::Ret && !term->operands.empty()) {
++                            AirVal rv = get_val(fn, bb_vals, term->operands[0]);
++                            if (has_ret_slot) {
++                                if (!store_to_slot(kRetSlotVid, ret_slot, rv)) return false;
++                            } else {
++                                out_ret = std::move(rv);
+                             }
+                         }
++                        emit_exit_local();
++                        return true;
+                     }
++
++                    // Resolve unconditional or compile-time constant-folded single target.
++                    uint32_t single_target = UINT32_MAX;
++                    nir_def *dyn_br_cond = nullptr;
++                    nir_def *dyn_sw_val = nullptr;
++                    if (term->kind == InstKind::Br) {
++                        if (!term->br_is_cond) {
++                            single_target = term->br_true_bb;
++                        } else {
++                            AirVal cond = get_val(fn, bb_vals, term->br_cond_val);
++                            nir_def *c1 = cond.ssa ? cond.ssa : nir_imm_false(&b_);
++                            bool const_cond = false;
++                            bool have_const = eval_const_bool(c1, const_cond);
++                            if (have_const) {
++                                single_target = const_cond ? term->br_true_bb : term->br_false_bb;
++                            } else {
++                                dyn_br_cond = c1;
++                            }
++                        }
++                    } else if (term->kind == InstKind::Switch) {
++                        AirVal sv = get_val(fn, bb_vals, term->operands[0]);
++                        nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
++                        uint64_t const_sv = 0;
++                        bool have_const_sv = eval_const_u64(sval, const_sv);
++                        if (have_const_sv) {
++                            single_target = term->br_false_bb;
++                            const uint64_t sm = mask_for_bits(sval->bit_size);
++                            for (const auto &sc : term->sw_cases) {
++                                if ((sc.val & sm) == (const_sv & sm)) {
++                                    single_target = sc.bb_idx;
++                                    break;
++                                }
++                            }
++                        } else {
++                            dyn_sw_val = sval;
++                        }
++                    }
++
++                    if (single_target != UINT32_MAX) {
++                        if (single_target < nbb) {
++                            live_bb[single_target] = 1;
++                            if (bb_is_dynamic[bi]) bb_is_dynamic[single_target] = 1;
++                        }
++                        if (!emit_edge_copies(bi, single_target, bb_vals, top_level_dag)) return false;
++                        if (loop_hdr != UINT32_MAX && region_set && !region_set->count(single_target)) {
++                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(single_target)), 1);
++                            nir_jump(&b_, nir_jump_break);
++                            return true;
++                        }
++                        if (loop_hdr != UINT32_MAX && single_target == loop_hdr) {
++                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
++                            nir_jump(&b_, nir_jump_continue);
++                            return true;
++                        }
++                        const uint32_t st = map_bb_to_sn(single_target);
++                        if (st == stop) {
++                            mark_stop_pc();
++                            return true;
++                        }
++                        if (st == EXIT) return true;
++                        if ((sn_preds[st].size() == 1u && sn_preds[st][0] == u) ||
++                            is_dup_leaf(st, stop)) {
++                            u = st;
++                            continue;
++                        }
++                        nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(single_target)), 1);
++                        const uint32_t sm = ipdom[u];
++                        if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
++                            is_clean_bounded_region(u, sm)) {
++                            if (!emit_pcvar_fallback_tail(u, sm)) return false;
++                            u = sm;
++                            continue;
++                        }
++                        return emit_pcvar_fallback_tail(u, stop);
++                    }
++
++                    if (dyn_br_cond != nullptr) {
++                        const uint32_t t_bb = term->br_true_bb;
++                        const uint32_t f_bb = term->br_false_bb;
++                        const uint32_t st = map_bb_to_sn(t_bb);
++                        const uint32_t sf = map_bb_to_sn(f_bb);
++
++                        // Structured loop early-continue / early-break guard: emit the jumping arm
++                        // directly as `if (jump_cond) { edge_copies; continue/break; }` and continue
++                        // linearly along the staying arm without nesting or falling back to pc_var.
++                        const bool t_is_jump = (loop_hdr != UINT32_MAX && region_set != nullptr) &&
++                                               (t_bb == loop_hdr || !region_set->count(t_bb));
++                        const bool f_is_jump = (loop_hdr != UINT32_MAX && region_set != nullptr) &&
++                                               (f_bb == loop_hdr || !region_set->count(f_bb));
++                        if (t_is_jump || f_is_jump) {
++                            if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
++                            if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
++                            if (t_is_jump && f_is_jump) {
++                                ++dynamic_cf_depth_;
++                                nir_if *jif = nir_push_if(&b_, dyn_br_cond);
++                                bool ok = emit_edge_copies(bi, t_bb, bb_vals, top_level_dag);
++                                if (ok) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(t_bb)), 1);
++                                    nir_jump(&b_, (t_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
++                                }
++                                nir_push_else(&b_, jif);
++                                if (ok) ok = emit_edge_copies(bi, f_bb, bb_vals, top_level_dag);
++                                if (ok) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(f_bb)), 1);
++                                    nir_jump(&b_, (f_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
++                                }
++                                nir_pop_if(&b_, jif);
++                                --dynamic_cf_depth_;
++                                return ok;
++                            }
++                            const uint32_t j_bb = t_is_jump ? t_bb : f_bb;
++                            const uint32_t stay_bb = t_is_jump ? f_bb : t_bb;
++                            const uint32_t stay_sn = t_is_jump ? sf : st;
++                            nir_def *j_cond = t_is_jump ? dyn_br_cond : nir_inot(&b_, dyn_br_cond);
++                            ++dynamic_cf_depth_;
++                            nir_if *jif = nir_push_if(&b_, j_cond);
++                            bool ok = emit_edge_copies(bi, j_bb, bb_vals, top_level_dag);
++                            if (ok) {
++                                nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(j_bb)), 1);
++                                nir_jump(&b_, (j_bb == loop_hdr) ? nir_jump_continue : nir_jump_break);
++                            }
++                            nir_pop_if(&b_, jif);
++                            --dynamic_cf_depth_;
++                            if (!ok) return false;
++                            if (!emit_edge_copies(bi, stay_bb, bb_vals, top_level_dag)) return false;
++                            if (stay_sn == stop) {
++                                mark_stop_pc();
++                                return true;
++                            }
++                            if (stay_sn == EXIT) return true;
++                            if ((sn_preds[stay_sn].size() == 1u && sn_preds[stay_sn][0] == u) ||
++                                is_dup_leaf(stay_sn, stop)) {
++                                u = stay_sn;
++                                continue;
++                            }
++                            nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(stay_bb)), 1);
++                            const uint32_t sm = ipdom[u];
++                            if (sm != EXIT && sm != stop && pdom_depth[sm] >= pdom_depth[stop] &&
++                                is_clean_bounded_region(u, sm)) {
++                                if (!emit_pcvar_fallback_tail(u, sm)) return false;
++                                u = sm;
++                                continue;
++                            }
++                            return emit_pcvar_fallback_tail(u, stop);
++                        }
++
++                        uint32_t m = ipdom[u];
++                        if (m == EXIT && stop != EXIT && !top_level_dag) {
++                            m = stop;
++                        }
++                        const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
++                        bool can_struct = depth_ok;
++                        std::unordered_set<uint32_t> St, Sf;
++                        if (can_struct) {
++                            St = collect_sub(st, m);
++                            Sf = collect_sub(sf, m);
++                            for (uint32_t x : St) {
++                                if (!is_dup_leaf(x, m) && Sf.count(x)) { can_struct = false; break; }
++                            }
++                        }
++                        if (can_struct) {
++                            can_struct = is_clean_single_entry(st, m, u, St) &&
++                                         is_clean_single_entry(sf, m, u, Sf);
++                        }
++                        if (can_struct) {
++                            if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
++                            if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
++                            const bool arm_store_stop = store_pc_on_stop && (m == stop);
++                            auto emit_branch_arm = [&](uint32_t arm_bb, uint32_t arm_sn) -> bool {
++                                if (!emit_edge_copies(bi, arm_bb, bb_vals, top_level_dag)) return false;
++                                if (loop_hdr != UINT32_MAX && region_set && !region_set->count(arm_bb)) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(arm_bb)), 1);
++                                    nir_jump(&b_, nir_jump_break);
++                                    return true;
++                                }
++                                if (loop_hdr != UINT32_MAX && arm_bb == loop_hdr) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
++                                    nir_jump(&b_, nir_jump_continue);
++                                    return true;
++                                }
++                                if (arm_sn == m) {
++                                    if (arm_store_stop) mark_stop_pc();
++                                    return true;
++                                }
++                                if (arm_sn != EXIT) {
++                                    return emit_range(arm_sn, m, arm_store_stop);
++                                }
++                                return true;
++                            };
++                            ++dynamic_cf_depth_;
++                            nir_if *bif = nir_push_if(&b_, dyn_br_cond);
++                            bool ok = emit_branch_arm(t_bb, st);
++                            nir_push_else(&b_, bif);
++                            if (ok) ok = emit_branch_arm(f_bb, sf);
++                            nir_pop_if(&b_, bif);
++                            --dynamic_cf_depth_;
++                            if (!ok) return false;
++                            u = m;
++                            continue;
++                        }
++
++                        // v321: Structured triangle-with-early-exit (e.g. SNL_FS14 contact-shadow raymarch
++                        // `if (hit) { if (++hits >= max) break; } next_step;`). When an inner early break/ret
++                        // forces ipdom[u] == EXIT, one arm (body_sn) still merges cleanly into the sibling arm
++                        // (merge_sn) for all non-exiting paths. Emit `if (c) { body } else { edge_copies }` and
++                        // continue linearly at merge_sn with zero pc_var dispatch and real hardware `br` break!
++                        if (loop_hdr != UINT32_MAX &&
++                            st != EXIT && sf != EXIT && st != sf) {
++                            auto try_tri_merge = [&](uint32_t body_sn, uint32_t merge_sn,
++                                                     std::unordered_set<uint32_t> &Bsub) -> bool {
++                                Bsub = collect_sub(body_sn, merge_sn);
++                                if (Bsub.empty()) return false;
++                                if (!is_clean_single_entry(body_sn, merge_sn, u, Bsub)) return false;
++                                // Require non-loop body nodes so every EXIT inside Bsub emits a real
++                                // nir_jump_break / nir_jump_continue out of the enclosing loop (never
++                                // falling through past the if into merge_sn).
++                                for (uint32_t x : Bsub) {
++                                    if (snodes[x].is_loop) return false;
++                                    for (uint32_t sc : sn_succs[x]) {
++                                        if (sc != merge_sn && sc != EXIT && !Bsub.count(sc)) return false;
++                                    }
++                                }
++                                // To continue linearly into merge_sn (when merge_sn != stop), merge_sn must
++                                // have no external predecessors outside {u} U Bsub (or be a dup leaf).
++                                if (merge_sn != stop && !is_dup_leaf(merge_sn, stop)) {
++                                    for (uint32_t pr : sn_preds[merge_sn]) {
++                                        if (pr != u && !Bsub.count(pr)) return false;
++                                    }
++                                }
++                                return true;
++                            };
++                            std::unordered_set<uint32_t> tri_sub;
++                            const bool tri_true_body = try_tri_merge(st, sf, tri_sub);
++                            const bool tri_false_body = !tri_true_body && try_tri_merge(sf, st, tri_sub);
++                            if (tri_true_body || tri_false_body) {
++                                if (t_bb < nbb) { live_bb[t_bb] = 1; bb_is_dynamic[t_bb] = 1; }
++                                if (f_bb < nbb) { live_bb[f_bb] = 1; bb_is_dynamic[f_bb] = 1; }
++                                const uint32_t merge_sn = tri_true_body ? sf : st;
++                                const bool merge_is_stop = (merge_sn == stop);
++                                const bool arm_store_stop = store_pc_on_stop && merge_is_stop;
++                                ++dynamic_cf_depth_;
++                                nir_if *tif = nir_push_if(&b_, dyn_br_cond);
++                                bool ok = emit_edge_copies(bi, t_bb, bb_vals, top_level_dag);
++                                if (ok) {
++                                    if (tri_true_body) {
++                                        ok = emit_range(st, sf, arm_store_stop);
++                                    } else if (arm_store_stop) {
++                                        mark_stop_pc();
++                                    }
++                                }
++                                nir_push_else(&b_, tif);
++                                if (ok) ok = emit_edge_copies(bi, f_bb, bb_vals, top_level_dag);
++                                if (ok) {
++                                    if (tri_false_body) {
++                                        ok = emit_range(sf, st, arm_store_stop);
++                                    } else if (arm_store_stop) {
++                                        mark_stop_pc();
++                                    }
++                                }
++                                nir_pop_if(&b_, tif);
++                                --dynamic_cf_depth_;
++                                if (!ok) return false;
++                                if (merge_is_stop) return true;
++                                u = merge_sn;
++                                continue;
++                            }
++                        }
++                    }
++
++                    // v307: Structured InstKind::Switch lowering via post-dominator ipdom[u].
++                    // Replaces pc_var state-machine dispatch (24+ insns/switch in WLE m6 light loops)
++                    // with mutually-exclusive nested if/else-if/else directly in NIR so ir3 shares
++                    // registers across switch arms and eliminates redundant state-variable compares.
++                    if (dyn_sw_val != nullptr) {
++                        uint32_t m = ipdom[u];
++                        if (m == EXIT && stop != EXIT && !top_level_dag) {
++                            m = stop;
++                        }
++                        const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
++                        const uint32_t def_bb = term->br_false_bb;
++                        struct SwitchArm {
++                            uint32_t bb = UINT32_MAX;
++                            uint32_t sn = UINT32_MAX;
++                            std::vector<uint64_t> vals;
++                        };
++                        std::vector<SwitchArm> arms;
++                        for (const auto &sc : term->sw_cases) {
++                            if (sc.bb_idx == def_bb) continue;
++                            bool found = false;
++                            for (auto &a : arms) {
++                                if (a.bb == sc.bb_idx) {
++                                    a.vals.push_back(sc.val);
++                                    found = true;
++                                    break;
++                                }
++                            }
++                            if (!found) {
++                                SwitchArm na;
++                                na.bb = sc.bb_idx;
++                                na.sn = map_bb_to_sn(sc.bb_idx);
++                                na.vals.push_back(sc.val);
++                                arms.push_back(std::move(na));
++                            }
++                        }
++                        const uint32_t def_sn = map_bb_to_sn(def_bb);
++                        bool can_struct = depth_ok && (arms.size() <= 16u);
++                        std::vector<std::unordered_set<uint32_t>> arm_subs;
++                        std::unordered_set<uint32_t> def_sub;
++                        if (can_struct) {
++                            arm_subs.reserve(arms.size());
++                            std::unordered_set<uint32_t> seen_nodes;
++                            for (const auto &a : arms) {
++                                auto sub = collect_sub(a.sn, m);
++                                if (!is_clean_single_entry(a.sn, m, u, sub)) {
++                                    can_struct = false;
++                                    break;
++                                }
++                                for (uint32_t x : sub) {
++                                    if (!is_dup_leaf(x, m) && !seen_nodes.insert(x).second) {
++                                        can_struct = false;
++                                        break;
++                                    }
++                                }
++                                if (!can_struct) break;
++                                arm_subs.push_back(std::move(sub));
++                            }
++                            if (can_struct) {
++                                def_sub = collect_sub(def_sn, m);
++                                if (!is_clean_single_entry(def_sn, m, u, def_sub)) {
++                                    can_struct = false;
++                                } else {
++                                    for (uint32_t x : def_sub) {
++                                        if (!is_dup_leaf(x, m) && !seen_nodes.insert(x).second) {
++                                            can_struct = false;
++                                            break;
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        if (can_struct) {
++                            const bool arm_store_stop = store_pc_on_stop && (m == stop);
++                            auto emit_sw_arm = [&](uint32_t arm_bb, uint32_t arm_sn) -> bool {
++                                if (arm_bb < nbb) {
++                                    live_bb[arm_bb] = 1;
++                                    bb_is_dynamic[arm_bb] = 1;
++                                }
++                                if (!emit_edge_copies(bi, arm_bb, bb_vals, top_level_dag)) return false;
++                                if (loop_hdr != UINT32_MAX && region_set && !region_set->count(arm_bb)) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(arm_bb)), 1);
++                                    nir_jump(&b_, nir_jump_break);
++                                    return true;
++                                }
++                                if (loop_hdr != UINT32_MAX && arm_bb == loop_hdr) {
++                                    nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(loop_hdr)), 1);
++                                    nir_jump(&b_, nir_jump_continue);
++                                    return true;
++                                }
++                                if (arm_sn == m) {
++                                    if (arm_store_stop) mark_stop_pc();
++                                    return true;
++                                }
++                                if (arm_sn != EXIT) {
++                                    return emit_range(arm_sn, m, arm_store_stop);
++                                }
++                                return true;
++                            };
++                            if (arms.empty()) {
++                                if (!emit_sw_arm(def_bb, def_sn)) return false;
++                                u = m;
++                                continue;
++                            }
++                            ++dynamic_cf_depth_;
++                            std::vector<nir_if *> sw_ifs;
++                            sw_ifs.reserve(arms.size());
++                            bool ok = true;
++                            for (const auto &a : arms) {
++                                nir_def *cond = nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[0]));
++                                for (size_t vi = 1u; vi < a.vals.size(); ++vi) {
++                                    cond = nir_ior(&b_, cond,
++                                                   nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[vi])));
++                                }
++                                nir_if *sif = nir_push_if(&b_, cond);
++                                sw_ifs.push_back(sif);
++                                if (ok) ok = emit_sw_arm(a.bb, a.sn);
++                                nir_push_else(&b_, sif);
++                            }
++                            if (ok) ok = emit_sw_arm(def_bb, def_sn);
++                            for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
++                                nir_pop_if(&b_, *it);
++                            }
++                            --dynamic_cf_depth_;
++                            if (!ok) return false;
++                            u = m;
++                            continue;
++                        }
++                    }
++
++                    // Local fallback to pc_var dispatch ONLY for unstructured multi-entry diamonds / switches.
++                    // Bound the fallback to `ipdom[u]` whenever the sub-region is single-entry so structured
++                    // emission immediately resumes at the merge point `bm` for the rest of the shader.
++                    if (!emit_block_term_pcvar(bi, term, bb_vals, top_level_dag, loop_hdr, region_set, false)) {
++                        return false;
++                    }
++                    const uint32_t bm = ipdom[u];
++                    if (bm != EXIT && bm != stop && pdom_depth[bm] >= pdom_depth[stop] &&
++                        is_clean_bounded_region(u, bm)) {
++                        if (!emit_pcvar_fallback_tail(u, bm)) return false;
++                        u = bm;
++                        continue;
++                    }
++                    return emit_pcvar_fallback_tail(u, stop);
+                 }
+-            }
+-            if (!terminated) {
+-                emit_exit();
+-            }
+-            return true;
++                return true;
++            };
++
++            return emit_range(entry_it->second, EXIT, false);
+         };
+ 
+         if (is_dag) {
++            std::vector<DagSuperNode> snodes;
++            std::unordered_map<uint32_t, uint32_t> bb_to_sn;
++            snodes.reserve(topo.size());
+             for (uint32_t bi : topo) {
+-                if (!live_bb[bi]) continue;
+-                const bool dyn = bb_is_dynamic[bi] != 0;
+-                if (dyn) ++dynamic_cf_depth_;
+-                bool ok = true;
+-                if (bi == 0) {
+-                    ok = emit_block(0, true, UINT32_MAX, nullptr, false);
+-                } else {
+-                    nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
+-                    ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
+-                    nir_pop_if(&b_, nif);
++                const uint32_t sni = static_cast<uint32_t>(snodes.size());
++                snodes.push_back(DagSuperNode{bi, false});
++                bb_to_sn[bi] = sni;
++            }
++            std::vector<std::vector<uint32_t>> sn_succs(snodes.size());
++            std::vector<uint32_t> sn_topo(snodes.size());
++            for (uint32_t i = 0u; i < static_cast<uint32_t>(snodes.size()); ++i) {
++                sn_topo[i] = i;
++                const uint32_t u = snodes[i].entry;
++                for (uint32_t v : cfg_succs[u]) {
++                    auto it = bb_to_sn.find(v);
++                    if (it != bb_to_sn.end() &&
++                        std::find(sn_succs[i].begin(), sn_succs[i].end(), it->second) == sn_succs[i].end()) {
++                        sn_succs[i].push_back(it->second);
++                    }
+                 }
+-                if (dyn) --dynamic_cf_depth_;
+-                if (!ok) return false;
+             }
++            auto no_child = [&](uint32_t) -> bool { return false; };
++            if (!emit_structured_dag(snodes, bb_to_sn, sn_succs, sn_topo,
++                                     nullptr, UINT32_MAX, 0u, no_child, nullptr)) {
++                return false;
++            }
+         } else {
+             // Cyclic CFG: compute dominators + natural loops over reachable blocks so reducible
+             // loops emit as nested structured nir_loops with guaranteed lane reconvergence at every
+@@ -7319,17 +8166,13 @@
+                     }
+                 }
+ 
+-                struct SuperNode {
+-                    uint32_t entry = 0;
+-                    bool is_loop = false;
+-                };
+-                std::vector<SuperNode> snodes;
++                std::vector<DagSuperNode> snodes;
+                 std::unordered_map<uint32_t, uint32_t> bb_to_sn;
+ 
+                 if (!irreducible) {
+                     for (uint32_t ch : max_child_hdrs) {
+                         const uint32_t sni = static_cast<uint32_t>(snodes.size());
+-                        snodes.push_back(SuperNode{ch, true});
++                        snodes.push_back(DagSuperNode{ch, true});
+                         for (uint32_t x : nat_loops[ch]) bb_to_sn[x] = sni;
+                     }
+                     std::vector<uint32_t> standalone;
+@@ -7339,7 +8182,7 @@
+                     std::sort(standalone.begin(), standalone.end());
+                     for (uint32_t bi : standalone) {
+                         const uint32_t sni = static_cast<uint32_t>(snodes.size());
+-                        snodes.push_back(SuperNode{bi, false});
++                        snodes.push_back(DagSuperNode{bi, false});
+                         bb_to_sn[bi] = sni;
+                     }
+ 
+@@ -7390,49 +8233,27 @@
+                     }
+ 
+                     if (!irreducible) {
+-                        // Emit reducible region in topological order — every child loop reconverges at
+-                        // its nir_pop_loop before any subsequent supernode (including barriers/sam)!
+-                        for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
+-                            const SuperNode &sn = snodes[sn_topo[idx]];
+-                            // The only omitted edges here are backedges to a live
+-                            // loop header; all forward predecessors ran already.
+-                            if (!live_bb[sn.entry]) continue;
+-                            const bool uncond_first = (idx == 0 && sn.entry == region_entry);
+-                            if (!sn.is_loop) {
+-                                if (uncond_first) {
+-                                    if (!emit_block(sn.entry, false, loop_hdr,
+-                                                    (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
+-                                        return false;
+-                                    }
+-                                } else {
+-                                    nir_if *nif = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+-                                    const bool ok = emit_block(sn.entry, false, loop_hdr,
+-                                                               (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
+-                                    nir_pop_if(&b_, nif);
+-                                    if (!ok) return false;
+-                                }
+-                            } else {
+-                                const uint32_t ch = sn.entry;
+-                                nir_if *guard_if = nullptr;
+-                                if (!uncond_first) {
+-                                    guard_if = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                                }
+-                                nir_loop *cloop = nir_push_loop(&b_);
+-                                const bool ok = emit_region(nat_loops[ch], ch, ch);
+-                                if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+-                                    nir_if *ex_if = nir_push_if(
+-                                        &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                                    nir_jump(&b_, nir_jump_break);
+-                                    nir_pop_if(&b_, ex_if);
+-                                }
+-                                nir_pop_loop(&b_, cloop);
+-                                if (guard_if) nir_pop_if(&b_, guard_if);
+-                                if (!ok) return false;
++                        auto emit_child = [&](uint32_t ch) -> bool {
++                            nir_loop *cloop = nir_push_loop(&b_);
++                            nir_loop_add_continue_construct(cloop);
++                            const bool ok = emit_region(nat_loops[ch], ch, ch);
++                            if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
++                                nir_if *ex_if = nir_push_if(
++                                    &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
++                                nir_jump(&b_, nir_jump_break);
++                                nir_pop_if(&b_, ex_if);
+                             }
+-                        }
+-                        return true;
++                            nir_pop_loop(&b_, cloop);
++                            return ok;
++                        };
++                        std::function<const std::unordered_set<uint32_t> &(uint32_t)> get_lm =
++                            [&](uint32_t ch) -> const std::unordered_set<uint32_t> & {
++                            return nat_loops[ch];
++                        };
++                        return emit_structured_dag(
++                            snodes, bb_to_sn, sn_succs, sn_topo,
++                            (loop_hdr != UINT32_MAX) ? &region_set : nullptr,
++                            loop_hdr, region_entry, emit_child, &get_lm);
+                     }
+                 }
+ 
+@@ -7586,6 +8407,7 @@
+                                 &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
+                         }
+                         nir_loop *cloop = nir_push_loop(&b_);
++                        nir_loop_add_continue_construct(cloop);
+                         const bool ok = emit_region(scc_set, eh, eh);
+                         if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+                             nir_if *ex_if = nir_push_if(
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v17+a830-small-ssa+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v18+a830-structured-cfg+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -52,6 +52,7 @@
+ 
+ void run_frontend_nir_passes(nir_shader *nir) {
+     const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
++    nir_lower_continue_constructs(nir);
+     nir_lower_global_vars_to_local(nir);
+     if (compute) {
+         nir_opt_deref(nir);
+@@ -387,7 +388,7 @@
+     if (v->writes_psize)           refl.flags |= NM_AIR_REFL_WRITES_PSIZE;
+     if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
+-    if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
++    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+     if (compiler->info->props.load_shader_consts_via_preamble)           refl.flags |= NM_AIR_REFL_PREAMBLE_CONSTS;
+     bool double_pvtmem_erratum = false;
