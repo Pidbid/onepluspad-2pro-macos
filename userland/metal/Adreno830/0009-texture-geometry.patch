@@ -1,0 +1,112 @@
+SPDX-License-Identifier: MIT
+Check linear view extents before allocating resources; never submit a failed texture descriptor.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -452,6 +452,19 @@
+     return arr * faces;
+ }
+ 
++// Validate before narrowing NSUInteger to the Gen8 descriptor fields. An
++// undersized pitch otherwise makes the last row extend past the mapped BO.
++static bool nm_v2_linear_geometry(MTLTextureDescriptor *desc, uint16_t fmt,
++                                  NSUInteger offset, NSUInteger pitch) {
++    const uint32_t cpp = nm_v2_bytes_per_pixel(fmt);
++    if (!cpp || !pitch || pitch > UINT32_MAX || desc.width > pitch / cpp ||
++        desc.arrayLength > 2048 || desc.depth > 2048) return false;
++    if (desc.textureType == MTLTextureTypeTextureBuffer)
++        return offset % cpp == 0 && desc.height == 1 && desc.width <= ((1u << 29) - 1);
++    return desc.width <= 16384 && desc.height <= 16384 && pitch <= 0x00ffffffu / 8 &&
++           ((offset | pitch) & 63u) == 0;
++}
++
+ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
+     char buf[33];
+     static const char kHex[] = "0123456789abcdef";
+@@ -5254,9 +5267,7 @@
+     const NSUInteger bpr = bytesPerRow
+         ? bytesPerRow
+         : (NSUInteger)nm_v2_required_linear_bytes_per_row(fmt, (uint32_t)desc.width);
+-    if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+-        return nil;
+-    }
++    if (!nm_v2_linear_geometry(desc, fmt, offset, bpr)) return nil;
+     const uint64_t minSliceBytes = (uint64_t)bpr * (uint64_t)desc.height;
+     const NSUInteger zOrLayers = (desc.textureType == MTLTextureType3D)
+         ? (desc.depth ? desc.depth : 1)
+@@ -5264,13 +5275,10 @@
+     const uint64_t sliceStride = (bytesPerImage >= minSliceBytes)
+         ? (uint64_t)bytesPerImage
+         : ((zOrLayers > 1) ? ((minSliceBytes + 4095ULL) & ~4095ULL) : minSliceBytes);
+-    if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) {
+-        return nil;
+-    }
++    if (zOrLayers == 0 || zOrLayers > 2048 ||
++        (zOrLayers > 1 && (sliceStride > UINT32_MAX || (sliceStride & 4095u)))) return nil;
++    if (offset > _length || sliceStride > (_length - offset) / zOrLayers) return nil;
+     const uint64_t viewBytes = sliceStride * (uint64_t)zOrLayers;
+-    if (offset > _length || viewBytes > (uint64_t)(_length - offset)) {
+-        return nil;
+-    }
+     NmV2ResourceInfo viewInfo{};
+     if (nm_v2_resource_create_view(dev, _res.token_id, _res.token_generation,
+                                    _res.token_kind, _res.token_flags,
+@@ -14128,14 +14136,11 @@
+                                 t, (unsigned)tex->_nmPixelFormat, (unsigned long)tex->_desc.width,
+                                 (unsigned long)tex->_desc.height, (unsigned long)tex->_bytesPerRow,
+                                 (unsigned)tex->_layerSizeBytes);
+-                if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+-                    @synchronized(_cmdBuf) {
+-                        _cmdBuf->_error = nm_make_error(
+-                            NM_V2_ERR_INVALID_ARG,
+-                            [NSString stringWithFormat:@"compute shadowed texture slot %u descriptor pack failed", t]);
+-                    }
+-                    return;
++                @synchronized(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                        [NSString stringWithFormat:@"compute texture slot %u descriptor pack failed", t]);
+                 }
++                return;
+             }
+             const BOOL texWritable = !_pipeline->_hasBindingReflection
+                 ? ((tex->_desc.usage == MTLTextureUsageUnknown) ||
+@@ -15257,12 +15262,10 @@
+                                         bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                         (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                                         (unsigned long)tex->_bytesPerRow, (unsigned)tex->_layerSizeBytes);
+-                        if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+-                            [self _recordError:NM_V2_ERR_INVALID_ARG
+-                                       message:[NSString stringWithFormat:@"graphics set %u shadowed texture slot %u descriptor pack failed",
+-                                                                          bindlessSlot, t]];
+-                            return NO;
+-                        }
++                        [self _recordError:NM_V2_ERR_INVALID_ARG
++                                   message:[NSString stringWithFormat:@"graphics set %u texture slot %u descriptor pack failed",
++                                                                      bindlessSlot, t]];
++                        return NO;
+                     }
+                     const BOOL texWritable = hasRefl
+                         ? ((t < 64u) ? ((rwTexLo & (1ULL << t)) != 0ULL)
+@@ -16616,8 +16619,8 @@
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || nm_v2_is_depth_stencil_format(fmt)) return nil;
+     const NSUInteger bpr = bytesPerRow ? bytesPerRow : [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+-    if (bpr == 0 || desc.height > (NSUInteger)(UINT64_MAX / bpr)) {
+-        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "zero_bpr_or_unmapped_fmt", desc, fmt, 0);
++    if (!nm_v2_linear_geometry(desc, fmt, offset, bpr)) {
++        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "invalid_linear_geometry", desc, fmt, 0);
+         return nil;
+     }
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+@@ -16626,8 +16629,9 @@
+     const uint64_t sliceStride = (bytesPerImage >= minSliceBytes)
+         ? (uint64_t)bytesPerImage
+         : ((zOrLayers > 1) ? ((minSliceBytes + 4095ULL) & ~4095ULL) : minSliceBytes);
+-    if (sliceStride == 0 || zOrLayers > (NSUInteger)(UINT64_MAX / sliceStride)) {
+-        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "slice_stride_overflow", desc, fmt, 0);
++    if (zOrLayers == 0 || zOrLayers > 2048 || sliceStride > UINT32_MAX ||
++        (zOrLayers > 1 && (sliceStride & 4095u))) {
++        nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "invalid_slice_stride", desc, fmt, 0);
+         return nil;
+     }
+     // D1-P0.3: Allocate ALL Z-slices for 3D textures and ALL layers for MSAA arrays!

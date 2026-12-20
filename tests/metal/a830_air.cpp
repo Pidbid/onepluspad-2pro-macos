@@ -61,8 +61,22 @@ int main(int argc, char **argv)
         }
         ok = ok && r.bindings[2].buffer_size == sizeof(float);
     }
+    if (!std::strcmp(argv[2], "exchange_waves") || !std::strcmp(argv[2], "exchange_waves_wide")) {
+        const auto waves = (r.flags & NM_AIR_REFL_CS_WAVES_MASK) >> NM_AIR_REFL_CS_WAVES_SHIFT;
+        const bool wide = !std::strcmp(argv[2], "exchange_waves_wide");
+        ok = ok && waves >= (wide ? 4u : 8u) && waves < 16 && !(waves % 2) &&
+             (waves / 2) * r.full_reg_footprint <= 96 && !r.pvtmem_size_bytes;
+    }
     if (!std::strcmp(argv[2], "colored_vertex")) ok = ok && r.stage == NM_AIR_STAGE_VERTEX && r.binding_count == 2;
     if (!std::strcmp(argv[2], "colored_fragment")) ok = ok && r.stage == NM_AIR_STAGE_FRAGMENT && !r.binding_count;
+    if (!std::strcmp(argv[2], "feedback_fragment")) {
+        ok = ok && r.fb_fetch_mask == 1 && r.binding_count == 1 &&
+             r.bindings[0].kind == NM_AIR_BIND_FRAMEBUFFER_FETCH && r.bindings[0].desc_slot == 192;
+    }
+    if (!std::strcmp(argv[2], "solid_fragment")) {
+        ok = ok && r.fs_mrt_written_mask == 1 && (r.fs_mrt_regid[0] & 255) != NM_AIR_INVALID_REGID &&
+             !std::strstr(sh.disasm_utf8, "alias.rt");
+    }
     if (ok) {
         std::printf("%s chip=%08x stage=%u nir=%zu code=%zu binary=%zu flags=%08x constlen=%u "
                     "local=%u,%u,%u regid=%u wgid=%u bindings=%u\n",

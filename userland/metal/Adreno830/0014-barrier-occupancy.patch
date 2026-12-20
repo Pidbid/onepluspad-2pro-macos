@@ -1,0 +1,110 @@
+SPDX-License-Identifier: MIT
+Budget register allocation for variable barrier kernels and expose the resident workgroup limit to Metal.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -82,6 +82,9 @@
+     NM_AIR_REFL_CS_ROUND_ROBIN         = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+     NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 22, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
+     NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 23, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
++    /* Resident waves for a variable-size CS barrier; zero means no barrier limit. */
++    NM_AIR_REFL_CS_WAVES_SHIFT = 24,
++    NM_AIR_REFL_CS_WAVES_MASK = 0x1fu << NM_AIR_REFL_CS_WAVES_SHIFT,
+ };
+ 
+ typedef enum NmAirBindingKind {
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v10+a830-dual-const+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v11+a830-barrier-waves+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -106,6 +106,12 @@
+         const uint16_t budget = (ctx->ir3->max_const_pipeline / 2u) & ~3u;
+         ctx->ir3->max_const_geom = std::min(ctx->ir3->max_const_geom, budget);
+         ctx->ir3->max_const_frag = std::min(ctx->ir3->max_const_frag, budget);
++        // IR3 uses this budget only for register allocation in variable-size
++        // kernels with control barriers. Metal, unlike Vulkan, can report a
++        // per-PSO limit. Allow the full r0..r47 file instead of forcing every
++        // kernel to spill down to 12 vec4s for 16 simultaneous waves.
++        ctx->ir3->max_variable_workgroup_size = (ctx->ir3->reg_size_vec4 / 48u) *
++            info->wave_granularity * info->threadsize_base;
+     }
+     glsl_type_singleton_init_or_ref();
+ #endif
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -321,6 +321,20 @@
+     if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
+     if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
+     if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= NM_AIR_REFL_USES_SHARED_MEM;
++    if (compiler->gen == 8 && entry.stage == AirStage::Compute && v->local_size_variable &&
++        v->shader->nir->info.uses_control_barrier) {
++        // A partially resident workgroup cannot make progress at a barrier.
++        // Match Mesa's wave-pair allocation, including branch stack limits.
++        const unsigned gran = compiler->info->wave_granularity;
++        const unsigned waves = (v->info.max_waves / gran) * gran;
++        if (!waves || waves > (NM_AIR_REFL_CS_WAVES_MASK >> NM_AIR_REFL_CS_WAVES_SHIFT)) {
++            ir3_shader_destroy(shader);
++            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++            res.error_detail = "invalid barrier wave occupancy";
++            return res;
++        }
++        refl.flags |= waves << NM_AIR_REFL_CS_WAVES_SHIFT;
++    }
+     if (v->mergedregs)             refl.flags |= NM_AIR_REFL_MERGED_REGS;
+     if (v->need_pixlod)            refl.flags |= NM_AIR_REFL_NEED_PIXLOD;
+     if (v->need_full_quad)         refl.flags |= NM_AIR_REFL_NEED_FULL_QUAD;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4189,6 +4189,7 @@
+     uint32_t _branchstack;
+     uint32_t _sharedSizeBytes;
+     uint32_t _reflectFlags;
++    uint32_t _maxGroupThreads;
+     uint32_t _localIdRegid;
+     uint32_t _wgidConstid;
+     uint32_t _wgsizeConstid;
+@@ -7782,7 +7783,8 @@
+         fn->_constantDataSize = r.constant_data_size;
+         fn->_shaderFlags = 0;
+         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
+-        fn->_shaderFlags |= r.flags & (NM_AIR_REFL_CS_FORCE_LINEAR | NM_AIR_REFL_CS_ROUND_ROBIN);
++        fn->_shaderFlags |= r.flags & (NM_AIR_REFL_CS_FORCE_LINEAR | NM_AIR_REFL_CS_ROUND_ROBIN |
++                                       NM_AIR_REFL_CS_WAVES_MASK);
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -8337,7 +8339,7 @@
+ @implementation NMV2ComputePipelineState
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
+ - (id<MTLDevice>)device { return _device; }
+-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
++- (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxGroupThreads; }
+ - (NSUInteger)threadExecutionWidth { return 64; }
+ - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
+ - (BOOL)supportIndirectCommandBuffers { return NO; }
+@@ -13893,7 +13895,8 @@
+     if (!threadsPerThreadgroup.width || !threadsPerThreadgroup.height || !threadsPerThreadgroup.depth ||
+         threadsPerThreadgroup.width > 1024 || threadsPerThreadgroup.height > 1024 ||
+         threadsPerThreadgroup.depth > 64 ||
+-        threadsPerThreadgroup.width * threadsPerThreadgroup.height * threadsPerThreadgroup.depth > 1024 ||
++        threadsPerThreadgroup.width * threadsPerThreadgroup.height * threadsPerThreadgroup.depth >
++            [_pipeline maxTotalThreadsPerThreadgroup] ||
+         threadgroupsPerGrid.width > UINT32_MAX || threadgroupsPerGrid.height > UINT32_MAX ||
+         threadgroupsPerGrid.depth > UINT32_MAX || nonUniformThreads.width > UINT32_MAX ||
+         nonUniformThreads.height > UINT32_MAX || nonUniformThreads.depth > UINT32_MAX) {
+@@ -18119,6 +18122,8 @@
+     // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4).
+     pso->_reflectFlags = (fn->_shaderFlags & (1u | (1u << 20) | (1u << 21))) |
+                          (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
++    const unsigned waves = (fn->_shaderFlags & NM_AIR_REFL_CS_WAVES_MASK) >> NM_AIR_REFL_CS_WAVES_SHIFT;
++    pso->_maxGroupThreads = waves ? std::min<NSUInteger>(1024, waves * pso.threadExecutionWidth) : 1024;
+     pso->_localIdRegid = fn->_csLocalIdRegid;
+     pso->_wgidConstid = fn->_csWgidConstid;
+     pso->_wgsizeConstid = fn->_csWgsizeConstid;

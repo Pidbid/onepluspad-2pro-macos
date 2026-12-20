@@ -1,0 +1,63 @@
+SPDX-License-Identifier: MIT
+Match Erhai's Metal target architecture and the single-sample A830 emitter.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15822,6 +15822,23 @@
+     return w ? w : self;
+ }
+ 
++// Use the same non-Apple target slice as Erhai's NativeBridgeMetalFrontend.
++// _MTLDevice's inherited implementation has no IOGPU hardware profile here.
++- (id)targetDeviceArchitecture {
++    Class cls = NSClassFromString(@"MTLTargetDeviceArchitecture");
++    id arch = [[cls alloc] init];
++    SEL cpu = sel_registerName("setCpuType:"), sub = sel_registerName("setSubType:");
++    SEL driver = sel_registerName("setDriverVersion:"), ver = sel_registerName("setVersion:");
++    if (![arch respondsToSelector:cpu] || ![arch respondsToSelector:sub] ||
++        ![arch respondsToSelector:driver] || ![arch respondsToSelector:ver]) return nil;
++    struct Version { uint16_t major; uint8_t minor, update; };
++    ((void (*)(id, SEL, int))objc_msgSend)(arch, cpu, 0x01000013);
++    ((void (*)(id, SEL, int))objc_msgSend)(arch, sub, 0x130);
++    ((void (*)(id, SEL, uint64_t))objc_msgSend)(arch, driver, 0);
++    ((void (*)(id, SEL, Version))objc_msgSend)(arch, ver, Version{});
++    return arch;
++}
++
+ - (NSString *)name { return @"Qualcomm Adreno 830 (NativeMetal V2)"; }
+ - (uint64_t)registryID {
+     NMV2DeviceState *st = nm_v2_state(self);
+@@ -15986,8 +16003,8 @@
+ - (BOOL)supportsPrimitiveMotionBlur { return NO; }
+ - (BOOL)supports32BitFloatFiltering { return YES; }
+ - (BOOL)isFloat32FilteringSupported { return YES; }
+-- (BOOL)supports32BitMSAA { return YES; }
+-- (BOOL)isMsaa32bSupported { return YES; }
++- (BOOL)supports32BitMSAA { return NO; }
++- (BOOL)isMsaa32bSupported { return NO; }
+ - (BOOL)supportsQueryTextureLOD { return YES; }
+ - (BOOL)supportsBCTextureCompression { return NO; }
+ - (BOOL)isBCTextureCompressionSupported { return NO; }
+@@ -16032,7 +16049,7 @@
+ - (BOOL)supportsRenderMemoryBarrier { return YES; }
+ - (BOOL)supportsComputeMemoryBarrier { return YES; }
+ - (BOOL)supportsConcurrentComputeDispatch { return YES; }
+-- (BOOL)supportsCombinedMSAAStoreAndResolveAction { return YES; }
++- (BOOL)supportsCombinedMSAAStoreAndResolveAction { return NO; }
+ - (BOOL)supportsViewportAndScissorArray { return YES; }
+ - (BOOL)supportsArrayOfTextures { return YES; }
+ - (BOOL)supportsArrayOfSamplers { return YES; }
+@@ -16164,13 +16181,11 @@
+     switch (gpuFamily) {
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+-        case MTLGPUFamilyCommon3:
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+         case MTLGPUFamilyMac1:
+ #pragma clang diagnostic pop
+         case MTLGPUFamilyMac2:
+-        case MTLGPUFamilyMetal3:
+             return YES;
+         default:
+             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.

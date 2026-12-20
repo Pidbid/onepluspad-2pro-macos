@@ -1,0 +1,28 @@
+SPDX-License-Identifier: MIT
+MPSGraph wraps page-aligned constants with their logical length (e.g. 256 B).
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16254,15 +16254,16 @@
+                               deallocator:(void (^)(void *pointer, NSUInteger length))deallocator {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !pointer || length == 0) return nil;
+-    // Contract 7 / Metal spec (#240.6): zero-copy requires 4 KiB page-aligned pointer & length
+-    // AND real kernel/backend host-page import; NEVER silently fall back to copying into a detached BO.
++    // The backend rounds BO_IMPORT to whole pages. Reserve exactly that range
++    // for alias tracking, but expose only the logical length to Metal and to
++    // the deallocator. Never substitute a detached allocation.
+     const uintptr_t addr = (uintptr_t)pointer;
+-    if ((addr & 4095u) != 0u || (length & 4095u) != 0u) {
+-        return nil;
+-    }
++    if ((addr & 4095u) || length > UINT32_MAX) return nil;
++    const uint64_t pinBytes = ((uint64_t)length + 4095ULL) & ~4095ULL;
++    if (pinBytes > st->_devInfo.max_bo_bytes) return nil;
+     int32_t resRc = NM_V2_OK;
+     NMV2IoSurfaceRoot *noCopyRes = [st _beginNoCopyHostImportRangeBase:(uint64_t)addr
+-                                                                 bytes:(uint64_t)length
++                                                                 bytes:pinBytes
+                                                                  outRc:&resRc];
+     if (!noCopyRes) {
+         return nil;

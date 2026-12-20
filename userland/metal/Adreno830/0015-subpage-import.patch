@@ -1,0 +1,115 @@
+SPDX-License-Identifier: MIT
+Expose page-offset MPS buffers as bounded views and provide CoreAnimation client storage with the original pitch.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -5331,6 +5331,14 @@
+     if (dev) {
+         if (_res.token_id != 0) {
+             if (_isHostImport) {
++                // destroy_ex returns a physical retirement receipt only for a
++                // root BO. Drop the logical subrange before retiring its root.
++                if (_rootRes.token_id) {
++                    nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
++                                           _res.token_kind, _res.token_flags);
++                    _res = _rootRes;
++                    _rootRes = {};
++                }
+                 if (nm_v2_resource_is_gpu_dirty(dev, _res.token_id, _res.token_generation,
+                                                 _res.token_kind, _res.token_flags) != 0) {
+                     (void)nm_v2_device_wait_idle(dev, 5000000000ULL);
+@@ -16259,11 +16267,16 @@
+     // for alias tracking, but expose only the logical length to Metal and to
+     // the deallocator. Never substitute a detached allocation.
+     const uintptr_t addr = (uintptr_t)pointer;
+-    if ((addr & 4095u) || length > UINT32_MAX) return nil;
+-    const uint64_t pinBytes = ((uint64_t)length + 4095ULL) & ~4095ULL;
+-    if (pinBytes > st->_devInfo.max_bo_bytes) return nil;
++    // MPSNDArray also wraps aligned scalars inside a mapped page. Pin the
++    // enclosing pages but never expose their prefix/suffix through the view.
++    const uint64_t head = addr & 4095u;
++    if ((addr & 1u) || length > UINT32_MAX - head) return nil;
++    const uint64_t base = addr - head;
++    const uint64_t span = head + length;
++    const uint64_t pinBytes = (span + 4095ULL) & ~4095ULL;
++    if (!base || base > UINT64_MAX - pinBytes || pinBytes > st->_devInfo.max_bo_bytes) return nil;
+     int32_t resRc = NM_V2_OK;
+-    NMV2IoSurfaceRoot *noCopyRes = [st _beginNoCopyHostImportRangeBase:(uint64_t)addr
++    NMV2IoSurfaceRoot *noCopyRes = [st _beginNoCopyHostImportRangeBase:base
+                                                                  bytes:pinBytes
+                                                                  outRc:&resRc];
+     if (!noCopyRes) {
+@@ -16271,17 +16284,17 @@
+     }
+     const BOOL hadIdleBeforeNoCopy = [st _hasIdleOrPendingIoSurfaceRoots];
+     NmV2ResourceInfo info{};
+-    int32_t allocRc = nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096,
+-                                           NM_FMT_NONE, (uint32_t)length, 1, (uint32_t)length,
+-                                           (uint64_t)addr, &info);
++    auto import = [&]() {
++        return nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, span, 4096, NM_FMT_NONE,
++                                    (uint32_t)span, 1, (uint32_t)span, base, &info);
++    };
++    int32_t allocRc = import();
+     if (allocRc != NM_V2_OK && info.token_id == 0 &&
+         (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN)) {
+         const BOOL purged = [st _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
+         if (purged || hadIdleBeforeNoCopy) {
+             info = NmV2ResourceInfo{};
+-            allocRc = nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096,
+-                                           NM_FMT_NONE, (uint32_t)length, 1, (uint32_t)length,
+-                                           (uint64_t)addr, &info);
++            allocRc = import();
+         }
+     }
+     [st _endNoCopyHostImportReservation:noCopyRes
+@@ -16290,16 +16303,20 @@
+         // Metal API contract: returning nil MUST NEVER invoke or retain the caller's deallocator.
+         return nil;
+     }
+-    if (!info.cpu_ptr) {
+-        info.cpu_ptr = pointer;
+-    } else if (info.cpu_ptr != pointer) {
+-        nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+-                               info.token_kind, info.token_flags);
++    const NmV2ResourceInfo root = info;
++    if ((uintptr_t)root.cpu_ptr != base ||
++        (head && nm_v2_resource_create_view(st->_dev, root.token_id, root.token_generation,
++                                            root.token_kind, root.token_flags, NM_RES_BUFFER,
++                                            head, length, NM_FMT_NONE, (uint32_t)length, 1,
++                                            (uint32_t)length, &info) != NM_V2_OK)) {
++        nm_v2_resource_destroy(st->_dev, root.token_id, root.token_generation,
++                               root.token_kind, root.token_flags);
+         return nil;
+     }
+-    nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+-                                    info.token_kind, info.token_flags);
++    nm_v2_resource_mark_cpu_written(st->_dev, root.token_id, root.token_generation,
++                                    root.token_kind, root.token_flags);
+     NMV2Buffer *buf = [[NMV2Buffer alloc] init];
++    if (head) buf->_rootRes = root;
+     buf->_device = (id<MTLDevice>)self;
+     buf->_backendBox = st->_backendBox;
+     buf->_res = info;
+@@ -17320,6 +17337,21 @@
+     return tex;
+ }
+ 
++// CoreAnimation supplies a CPU raster with an explicit byte offset and pitch.
++// The backing is client storage, not an Adreno TILE6_3 allocation. Retain its
++// pinned buffer for the lifetime of the texture, including GPU retirement.
++- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)bytes
++                                          length:(NSUInteger)length
++                                      descriptor:(MTLTextureDescriptor *)desc
++                                          offset:(NSUInteger)offset
++                                     bytesPerRow:(NSUInteger)pitch {
++    if (!bytes || !desc || !pitch || offset >= length || !desc.width || !desc.height ||
++        desc.height > (length - offset) / pitch || (((uintptr_t)bytes + offset) & 63u)) return nil;
++    id<MTLBuffer> buffer = [self newBufferWithBytesNoCopy:bytes length:length
++                                                  options:MTLResourceStorageModeShared deallocator:nil];
++    return [buffer newTextureWithDescriptor:desc offset:offset bytesPerRow:pitch];
++}
++
+ - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes
+                                      length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor *)desc

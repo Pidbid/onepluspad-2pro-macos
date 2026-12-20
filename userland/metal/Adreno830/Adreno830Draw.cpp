@@ -305,7 +305,7 @@ NmEmitStatus tileTransfer(Builder &ib, const Attachment &a, bool store) {
     return event(ib, CCU_END_RESOLVE_GROUP);
 }
 
-NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p, Resources table) {
+NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p, Resources table, bool feedback) {
     if (!p.render_width || p.render_width > 16384 || !p.render_height || p.render_height > 16384 ||
         p.color_count > 8 || p.has_depth_stencil > 1 || (!p.color_count && !p.has_depth_stencil)) return invalid;
     if (p.sample_count != 1 || p.reserved > 1 || p.render_mode > NM_RENDER_MODE_GMEM) return unsupported;
@@ -315,6 +315,7 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     s.depthFormat = p.has_depth_stencil ? p.depth_stencil.pixel_format : 0;
     if (p.has_depth_stencil && !s.depthFormat) return invalid;
     const bool gmem = p.render_mode == NM_RENDER_MODE_GMEM;
+    if (feedback && gmem) return unsupported;
     const uint32_t w = gmem ? alignTo(s.width, NM_ADRENO830_TILE_ALIGN_W) : 0;
     const uint32_t h = gmem ? alignTo(s.height, NM_ADRENO830_TILE_ALIGN_H) : 0;
     if (gmem) {
@@ -377,6 +378,10 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     EMIT(ib.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &one, 1));
     EMIT(ib.emit_pkt7(CP_SET_MODE, &zero, 1));
     REG(A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS));
+    // NativeMetal f90e39359e and Turnip tu6_emit_prim_order: overlapping
+    // fragments reading an attachment need raster order. Gen8 moved this
+    // register and removed CCUSINGLECACHELINESIZE; use the A8XX packer.
+    REG(GRAS_SC_CNTL(A8XX, .single_prim_mode = feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH));
     REG(GRAS_BIN_FOVEAT(A8XX, .dword = 0u));
     REG(RB_BIN_FOVEAT(A8XX, .dword = 0u));
     EMIT(ib.emit_bin_geometry(w, h, gmem, active, s.depthFormat != 0, stencil(s.depthFormat)));
@@ -767,11 +772,15 @@ NmEmitStatus vertices(DrawState &s, Builder &ib, const NmVertexInputPayload &v, 
         if (!a.vertex_format || a.vertex_format >= std::size(attributes) || a.buffer_index >= v.binding_count || a.offset > 4095) return invalid;
         const auto &b = v.bindings[a.buffer_index];
         const auto &f = attributes[a.vertex_format];
-        if (a.dst_regid > unused - f.components || a.offset + f.bytes > b.size_bytes) return bounds;
+        // The A830 frontend packs the reflected write mask above the 8-bit
+        // register. Unreflected attributes use the source format's width.
+        const uint32_t reg = a.dst_regid & 255, requested = a.dst_regid >> 8;
+        const uint32_t mask = requested ? requested : (1u << f.components) - 1;
+        if (mask > 15 || reg + std::bit_width(mask) > unused || a.offset + f.bytes > b.size_bytes) return bounds;
         REG(A6XX_VFD_FETCH_INSTR_INSTR(i, .idx = a.buffer_index, .offset = a.offset, .instanced = b.step_function != 0,
             .format = f.hw, .swap = a.vertex_format == NM_VTX_FMT_UCHAR4_NORM_BGRA ? WXYZ : WZYX, .unk30 = true, ._float = !f.integer));
         REG(A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u));
-        REG(A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = (1u << f.components) - 1, .regid = a.dst_regid));
+        REG(A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = mask, .regid = reg));
     }
     s.attributes = v.attr_count;
     return inputCounts(ib, s);
@@ -915,7 +924,8 @@ NmEmitStatus draw(DrawState &s, nm::pm4_a830::A830IbBuilder &ib, const NmCommand
     if (cmd.opcode == NM_CMD_BEGIN_PASS) {
         if (s.passId || !cmd.pass_id) return invalid;
         if (size != sizeof(NmRenderPassBeginPayload)) return unsupported;
-        EMIT(begin(s, ib, read<NmRenderPassBeginPayload>(payload), table));
+        if (a[2] > 1) return invalid;
+        EMIT(begin(s, ib, read<NmRenderPassBeginPayload>(payload), table, a[2] != 0));
         s.passId = cmd.pass_id;
         return NM_EMIT_OK;
     }

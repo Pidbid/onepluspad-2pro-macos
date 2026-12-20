@@ -48,7 +48,7 @@ def prepare(out, mesa, native, elden):
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(out))
     run('git', 'apply', *sorted((out / 'patches').glob('000*.patch')), cwd=out / 'mesa', env=env)
     run('git', 'apply', '--include=cpp/air-to-nir/src/*', '--include=cpp/air-to-nir/include/*',
-        ROOT / 'userland/metal/Adreno830/0005-compute-driver.patch', cwd=out,
+        *sorted((ROOT / 'userland/metal/Adreno830').glob('*.patch')), cwd=out,
         env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(out.parent)))
 
 

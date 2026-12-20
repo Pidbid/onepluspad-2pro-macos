@@ -41,7 +41,12 @@ NmEmitStatus sync(IB &ib, const NmCommandRecord &cmd, const NmResourceDescriptor
     if (cmd.opcode == NM_CMD_BARRIER) {
         const bool flush = cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH;
         const bool invalidate = cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
-        return ib.emit_barrier(flush, invalidate, flush || invalidate);
+        const auto status = ib.emit_barrier(flush, invalidate, flush || invalidate);
+        // Piano A830 feedback flush: wait for the ME after CCU clean,
+        // UCHE invalidate, blit clean, memory writes and idle.
+        if (status == NM_EMIT_OK && cmd.pass_id && flush && invalidate)
+            return ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+        return status;
     }
     const bool timestamp = cmd.opcode == NM_CMD_WRITE_TIMESTAMP;
     const bool wait = cmd.opcode == NM_CMD_WAIT_FENCE;

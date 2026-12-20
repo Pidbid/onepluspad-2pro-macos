@@ -1,0 +1,76 @@
+SPDX-License-Identifier: MIT
+Adapt NativeMetal f90e39359e (attachment feedback), 516d1c04291 (host writes) and 24d15979 (Gen7+ forwarding) to Gen8.
+
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v12+a830-register-mrt+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v14+a830-forwarding+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -118,6 +118,11 @@
+         // kernel to spill down to 12 vec4s for 16 simultaneous waves.
+         ctx->ir3->max_variable_workgroup_size = (ctx->ir3->reg_size_vec4 / 48u) *
+             info->wave_granularity * info->threadsize_base;
++        // UniXNU/NativeMetal #19 and 24d15979: do not assume that the
++        // third MAD operand can forward an earlier full/half relative read.
++        ctx->ir3->delay_slots.non_alu = 6;
++        ctx->ir3->delay_slots.cat3_src2_read = 0;
++        ctx->ir3->has_predication = false;
+     }
+     glsl_type_singleton_init_or_ref();
+ #endif
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2214,7 +2214,10 @@
+                         resource_count: 0,
+                         payload_offset: pay_off,
+                         payload_bytes: pay_len,
+-                        inline_args: [u64::from(pass_id), u64::from(unsplittable), 0, 0, 0],
++                        // NativeMetal f90e39359e: pass the actual feedback decision
++                        // to the emitter, including aliases of active attachments.
++                        inline_args: [u64::from(pass_id), u64::from(unsplittable),
++                                      u64::from(pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false)), 0, 0],
+                     });
+                     for (ridx, va) in att_relocs {
+                         relocs.push(NmRelocEntry {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -5105,6 +5105,17 @@
+             [st _invalidateShadowRootsOverlappingRange:_physRange];
+         }
+     }
++    // Like OPD2404, publish possible writes through shared host contents.
++    // A subpage view must dirty its pinned BO, not the transient view token.
++    if (_isHostImport) {
++        const auto &root = _rootRes.token_id ? _rootRes : _res;
++        NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
++        if (dev && !nm_v2_resource_is_gpu_dirty(dev, root.token_id, root.token_generation,
++                                                root.token_kind, root.token_flags)) {
++            nm_v2_resource_mark_cpu_written(dev, root.token_id, root.token_generation,
++                                            root.token_kind, root.token_flags);
++        }
++    }
+     return _res.cpu_ptr;
+ }
+ - (uint64_t)gpuAddress { return _res.gpu_va; }
+@@ -16036,11 +16047,10 @@
+ - (BOOL)supportsMeshShaders { return NO; }
+ - (BOOL)supportsTileShaders { return NO; }
+ - (BOOL)supportsImageBlocks { return NO; }
+-- (BOOL)supportsProgrammableBlending { return NO; }
+-// Contract 7 honest reporting (Stage B Run #8): RenderBox checks isFramebufferReadSupported to set
+-// bit 0x4000 in its UInt4 FC and drop MTLTextureUsageShaderRead; since framebuffer fetch bindings
+-// (slots 192..199) are not wired yet, report NO so RenderBox uses standard texture sampling cleanly!
+-- (BOOL)isFramebufferReadSupported { return NO; }
++// NativeMetal #2: CoreAnimation and RenderBox require both queries for
++// coverage masks. Slots 192..199 read the raster-ordered SYSMEM attachments.
++- (BOOL)supportsProgrammableBlending { return YES; }
++- (BOOL)isFramebufferReadSupported { return YES; }
+ // Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
+ // so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
+ // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget

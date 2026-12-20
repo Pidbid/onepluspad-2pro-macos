@@ -20,6 +20,10 @@ for kind in Batch Blit Draw; do
     clang++ "${flags[@]}" "tests/metal/Adreno830${kind}Test.cpp" "${objects[@]}" -o "$out/test-$kind"
     "$out/test-$kind" "$out/transfers.bin"
 done
+if [[ $(uname -s) == Darwin ]]; then
+    clang++ "${flags[@]}" -fobjc-arc tests/metal/Adreno830StitchTest.mm -framework Foundation -framework Metal -o "$out/test-Stitch"
+    "$out/test-Stitch"
+fi
 if [[ $# == 3 ]]; then
     air=$3
     mkdir -p "$out/air-cache"

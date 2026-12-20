@@ -108,6 +108,42 @@ fn writable_surface_maintenance_follows_device_info_across_pressure_queries() {
 }
 
 #[test]
+fn replay_preserves_mappings_but_context_loss_invalidates_them() {
+    let mut c = Client::new();
+    c.info.va_size = 4 * 4096;
+    let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+    let request = ResourceAllocRequest {
+        kind: ResourceKind::ShaderBinary as u16, size_bytes: 4096, align_bytes: 4096,
+        layout: ImageLayout::Linear as u16, pixel_format: 0, width: 4096, height: 1, stride_bytes: 4096,
+        visibility: ResourceRegistry::default_visibility_for(CoherencyMode::NonCoherent, false),
+        external_handle: None,
+    };
+    let mut registry = ResourceRegistry::new(gpu.address_space_generation(), Default::default());
+    let shader = gpu.allocate_or_import(&request).unwrap();
+    registry.register_resource(shader, None, None).unwrap();
+    gpu.write_bo(shader.token, 0, b"saved").unwrap();
+    let job = gpu.submit_ibs(&[&[0x70100001, 0]], None, 0).unwrap();
+    gpu.transport_mut().wire.suspends += 1;
+    assert!(matches!(gpu.wait(job, 1000000), Err(XnuAdrenoError::GpuSuspended { .. })));
+    gpu.retire(job).unwrap();
+    assert_eq!(gpu.map_gpu_va(shader.token).unwrap().va, shader.gpu_addr.va);
+    assert_eq!(gpu.read_bo(shader.token, 0, 5).unwrap(), b"saved");
+    let next = gpu.allocate_or_import(&request).unwrap();
+    registry.register_resource(next, None, None).unwrap();
+    let job = gpu.submit_ibs(&[&[0x70100001, 0]], None, 0).unwrap();
+    assert!(gpu.wait(job, 1000000).unwrap());
+    gpu.retire(job).unwrap();
+    gpu.transport_mut().wire.faults += 1;
+    gpu.transport_mut().wire.suspends += 1;
+    assert!(matches!(gpu.poll_status(), Err(XnuAdrenoError::GpuFault { .. })));
+    assert!(gpu.map_gpu_va(shader.token).is_err());
+    assert!(gpu.map_gpu_va(next.token).is_err());
+    assert!(gpu.poll_status().is_ok());
+    gpu.free_bo(next.token).unwrap();
+    gpu.free_bo(shader.token).unwrap();
+}
+
+#[test]
 fn reject_incompatible_device_before_queue_creation() {
     for (chip, start, size, flags) in [(0, 4096, 4096, 1), (ADRENO830_CHIP_ID_KGSL, 0, 4096, 1),
         (ADRENO830_CHIP_ID_KGSL, 4096, 4096, 0), (ADRENO830_CHIP_ID_KGSL, 4096, 4095, 1),
