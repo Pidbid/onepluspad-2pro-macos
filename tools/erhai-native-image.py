@@ -29,6 +29,20 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def stage_plugin(graphics, bundle, marker):
+    # desktop_recipe carries staged file modes into Project. Private transfers
+    # can be 0700/0600; WindowServer is not root. Keep the outer tree private.
+    staged = graphics / bundle.name
+    shutil.copytree(bundle, staged)
+    executable = staged / 'Contents/MacOS/NativeAdrenoMetal'
+    for path in staged.rglob('*'):
+        if path.is_file():
+            path.chmod(0o755 if path == executable else 0o644)
+    published = graphics / marker.name
+    shutil.copyfile(marker, published)
+    published.chmod(0o644)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('base', 'plugin', 'output'):
@@ -78,8 +92,7 @@ def main():
     graphics.mkdir()
     for name in ('adreno-firmware', 'erhai-metal-probe'):
         shutil.copy2(base / 'graphics' / name, graphics / name)
-    shutil.copytree(bundle, graphics / bundle.name)
-    shutil.copy2(marker, graphics / marker.name)
+    stage_plugin(graphics, bundle, marker)
     # The V2 principal class checks the sibling publication marker before opening IOKit.
     recipe = out / 'publish.toml'
     recipe.write_text('[[file]]\nvolume = "Project"\nsource = "graphics/NativeAdrenoMetal.publish"\n'

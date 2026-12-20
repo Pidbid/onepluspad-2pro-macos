@@ -46,6 +46,32 @@ Adreno 830 compute reflection for the locked NativeMetal and Elden sources.
      return ok;
  }
  
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v10+a830+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v10+a830-dual-const+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -99,6 +99,14 @@
+         std::free(ctx);
+         return NM_AIR_ERR_IR3_COMPILE_FAILED;
+     }
++    if (is_a830) {
++        // VS and FS are specialized and cached independently. Budget before
++        // IR3 preamble promotion so any two variants can share the constant
++        // file. Clamping the reflected constlen would truncate shader loads.
++        const uint16_t budget = (ctx->ir3->max_const_pipeline / 2u) & ~3u;
++        ctx->ir3->max_const_geom = std::min(ctx->ir3->max_const_geom, budget);
++        ctx->ir3->max_const_frag = std::min(ctx->ir3->max_const_frag, budget);
++    }
+     glsl_type_singleton_init_or_ref();
+ #endif
+ 
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
 @@ -391,7 +391,21 @@
