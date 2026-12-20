@@ -163,20 +163,29 @@ NmEmitStatus clear(Builder &ib, const DrawState &s, Surface dst, Format f, const
     return ib.emit_pkt7(CP_BLIT, &op, 1);
 }
 
-NmEmitStatus surface(Resources resources, const DrawState &s, const Attachment &a, Surface &dst) {
+NmEmitStatus surface(Resources resources, const DrawState &s, const Attachment &a, Surface &dst, bool gmem = false) {
     if (a.width < s.width || a.width > 16384 || a.height < s.height || a.height > 16384 ||
         a.load_action > NM_LOAD_ACTION_CLEAR || !a.stride_bytes || a.stride_bytes > 0x3fffc0) return invalid;
     if (a.store_action > NM_STORE_ACTION_STORE || a.sample_count != 1) return unsupported;
     if ((a.va | a.stride_bytes) & 63) return alignment;
-    const auto *res = find(resources, a.va, a.size_bytes);
-    if (!res || !(res->visibility.gpu_access_mask & 2) || res->gpu_addr.va != a.va ||
-        res->pixel_format != a.pixel_format || res->layout != a.layout ||
-        res->stride_bytes != a.stride_bytes || res->width != a.width || res->height != a.height) return bounds;
+    // Core Animation reuses the same heap address for different views in one
+    // batch. Dimensions, access and tile approval must belong to one view.
+    if (!a.va || !a.size_bytes || a.va >= (1ull << 48) || a.size_bytes > (1ull << 48) - a.va) return bounds;
+    const uint32_t required = gmem ? NM_VIS_GMEM_APPROVED_BY_BACKEND :
+        a.layout == NM_LAYOUT_UBWC_4 ? NM_VIS_UBWC_APPROVED_BY_BACKEND : 0;
+    NmEmitStatus match = bounds;
+    for (const auto &r : resources) {
+        if (r.gpu_addr.va != a.va || r.gpu_addr.size_bytes < a.size_bytes || !(r.visibility.gpu_access_mask & 2) ||
+            r.pixel_format != a.pixel_format || r.layout != a.layout || r.stride_bytes != a.stride_bytes ||
+            r.width != a.width || r.height != a.height) continue;
+        match = (r.visibility.capability_flags & required) == required ? NM_EMIT_OK : unsupported;
+        if (match == NM_EMIT_OK) break;
+    }
+    if (match != NM_EMIT_OK) return match;
     dst.va = a.va;
     dst.pitch = a.stride_bytes;
     const auto fmt = colorFormat(a.pixel_format);
     if (a.layout == NM_LAYOUT_UBWC_4) {
-        if (!(res->visibility.capability_flags & NM_VIS_UBWC_APPROVED_BY_BACKEND)) return unsupported;
         if (a.va & 4095) return alignment;
         NmA830Ubwc5Layout l{};
         EMIT(nm_a830_compute_ubwc5_layout(a.width, a.height, a.pixel_format, 1, 1, 1, &l));
@@ -310,8 +319,7 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     const uint32_t h = gmem ? alignTo(s.height, NM_ADRENO830_TILE_ALIGN_H) : 0;
     if (gmem) {
         const auto &a = p.colors[0];
-        const auto *r = find(table, a.va, a.size_bytes);
-        if (s.colors != 1 || s.depthFormat || !r || !(r->visibility.capability_flags & NM_VIS_GMEM_APPROVED_BY_BACKEND) ||
+        if (s.colors != 1 || s.depthFormat ||
             !nm_a830_single_tile(s.width, s.height, a.pixel_format, a.layout))
             return unsupported;
         s.tile = a;
@@ -330,7 +338,7 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
         const auto f = colorFormat(a.pixel_format);
         if (!f.bytes || a.flags) return unsupported;
         Surface rt{};
-        EMIT(surface(table, s, a, rt));
+        EMIT(surface(table, s, a, rt, gmem));
         if (!gmem && a.load_action == NM_LOAD_ACTION_CLEAR) EMIT(clear(ib, s, rt, f, a.clear_value));
         s.formats[i] = a.pixel_format;
         active |= 1u << i;
@@ -664,6 +672,7 @@ NmEmitStatus pipeline(DrawState &s, Builder &ib, const uint8_t *data, uint32_t s
         !scratch(table, x.fs_pvtmem_va, x.fs_pvtmem_size_per_item, x.fs_pvtmem_total_size, fw)) return bounds;
     s.vsConstants = std::max(8u, alignTo(p.vs_constlen_vec4s, 4));
     s.fsConstants = std::max(4u, alignTo(p.fs_constlen_vec4s, 4));
+    if (s.vsConstants + s.fsConstants > 512) return bounds;
     s.driverWords = x.vs_driver_param_dwords;
     s.driverOffset = s.driverWords ? x.vs_driver_param_offset_vec4 : 0;
     if (s.driverOffset >= s.vsConstants) return bounds;

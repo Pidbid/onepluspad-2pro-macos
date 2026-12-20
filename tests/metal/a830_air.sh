@@ -41,3 +41,9 @@ test "$(wc -c < "$out/colored_vertex.ir3.bin")" -gt "$(wc -c < "$out/colored_ver
 for op in 'ldib\..*base0 .*, 0$' 'ldc\..*, 2$' 'mad\.f32 ' 'stib\..*base0 .*, 1$'; do
     grep -E "$op" "$out/scale_and_offset.ir3.txt"
 done
+if [[ -n ${QUARTZCORE_METALLIB:-} ]]; then
+    xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$out/cpp/air-to-nir/include" \
+        -I"$source_dir/../../drivers/soc/gpu/Sm8750Gpu/board" "$source_dir/a830_compositor.cpp" \
+        "$out/$host/libAdreno830Air.a" -lz -o "$out/$host/compositor"
+    "$out/$host/compositor" "$QUARTZCORE_METALLIB"
+fi

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 import hashlib
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,27 @@ class NativeImageTests(unittest.TestCase):
                 self.check_rejected(base, plugin, dst, 'fresh output')
             self.assertEqual((out / 'BOOT.BIN').read_bytes(), b'original')
             self.assertFalse((base / 'work').exists())
+
+    def test_private_transfer_remains_private_but_project_is_readable_by_windowserver(self):
+        stage = runpy.run_path(str(ROOT / 'tools/erhai-native-image.py'))['stage_plugin']
+        with tempfile.TemporaryDirectory() as d:
+            src, graphics = Path(d) / 'input', Path(d) / 'graphics'
+            graphics.mkdir(mode=0o700)
+            bundle = src / 'NativeAdrenoMetal.bundle'
+            marker = src / 'NativeAdrenoMetal.publish'
+            exe = bundle / 'Contents/MacOS/NativeAdrenoMetal'
+            files = (exe, bundle / 'Contents/Info.plist', bundle / 'Contents/_CodeSignature/CodeResources', marker)
+            for f in files:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(f.name.encode())
+                f.chmod(0o700 if f == exe else 0o600)
+            stage(graphics, bundle, marker)
+            for f in files:
+                target = graphics / f.relative_to(src)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755 if f == exe else 0o644)
+                self.assertEqual(target.read_bytes(), f.read_bytes())
+                self.assertEqual(f.stat().st_mode & 0o077, 0)
+            self.assertEqual(graphics.stat().st_mode & 0o077, 0)
 
     def test_changed_binary_or_link_stops_before_writing(self):
         with tempfile.TemporaryDirectory() as d:
