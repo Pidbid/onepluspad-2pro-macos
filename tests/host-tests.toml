@@ -386,6 +386,42 @@ paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gpu-a830-client-query"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoClient.",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+         "drivers/soc/gpu/tests/adreno830-client-query.cpp"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/IOKit"
+echo '#include "XnuMemoryFixture.h"' > "$OUT/IOKit/IOReturn.h"
+clang++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -I"$a/../board/tests/host-include" -I"$a/tests" -I"$a" \
+  "$a/NativeAdrenoClient.cpp" drivers/soc/gpu/tests/adreno830-client-query.cpp -o "$OUT/query"
+"$OUT/query"
+'''
+
+[[test]]
+name = "gpu-a830-readback"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoClient.",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/A830SelfTest.",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830selftest.cpp",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/Adreno830Readback.h",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/erhai-a830-readback.cpp"]
+needs = ["METAL_SDK"]
+run = '''
+g=drivers/soc/gpu/Sm8750Gpu
+a=$g/adreno830
+k=$g/kits/AdrenoPM4
+python3 "$a/tests/run-host-tests.py" --unixnu "$g" --out "$OUT" test_a830selftest
+xcrun clang -arch arm64 -isysroot "$METAL_SDK" -std=c11 -c "$k/AdrenoPM4.c" -o "$OUT/pm4.o"
+xcrun clang++ -arch arm64 -isysroot "$METAL_SDK" -std=c++17 -O2 -Wall -Wextra -Werror \
+  -DADRENO830_HOST_TEST -I"$a" -I"$g/board" -I"$k" -Wl,-dead_strip \
+  "$a/tests/erhai-a830-readback.cpp" "$a/NativeAdrenoClient.cpp" "$a/A830SelfTest.cpp" "$OUT/pm4.o" \
+  -framework IOKit -framework CoreFoundation -o "$OUT/erhai-a830-readback"
+'''
+
+[[test]]
 name = "gpu-retired-fence-memstore"
 paths = ["drivers/soc/gpu/", "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch"]
 run = "c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/gpu/tests/retired-fence-memstore.cpp -lpthread -o $OUT/t && $OUT/t"

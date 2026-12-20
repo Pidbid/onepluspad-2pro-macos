@@ -9,6 +9,7 @@
 #include "A830FakeGpu.h"
 #include "A830HostSched.h"
 #include "A830SelfTest.h"
+#include "Adreno830Readback.h"
 #include "AdrenoPM4.h"
 #include "Adreno830Status.h"
 #include <chrono>
@@ -458,6 +459,33 @@ void streams()
     EXPECT(A830SelfTest::copyWords(src,dst,2,true,out,512)==15 && out[1]==A8XX_EVENT_CACHE_INVALIDATE7);
     const uint32_t values[2]={7,8};
     EXPECT(A830SelfTest::fillWords(dst,values,2,out,512)==9 && out[3]==7 && out[7]==8);
+    {
+        using namespace Adreno830Readback;
+        // Crossing 4 GiB must carry into the high address word, not wrap onto the first page.
+        constexpr uint64_t boundary=1ull<<32;
+        uint32_t ib[pageWords],data[2*pageWords]{};
+        const size_t words=encode(boundary-pageBytes,ib,pageWords);
+        AdrenoPM4Packet packets[pixels+1];
+        size_t count=0;
+        CHECK(AdrenoPM4Plan(ib,words,packets,pixels+1,&count)==AdrenoPM4Success && count==pixels+1);
+        for(size_t i=0;i<pixels;++i) {
+            const auto &p=packets[i];
+            CHECK(p.type==7 && p.identifier==A8XX_PM4_CP_MEM_WRITE && p.payload_words==3);
+            const auto *w=ib+p.header_word+1;
+            const uint64_t addr=w[0]|(uint64_t(w[1])<<32);
+            CHECK(addr==boundary-(pixels/2)*4+i*4);
+            CHECK(w[2]==(0xff000000u|uint32_t(i/width)<<8|uint32_t(i%width)));
+            data[(addr-(boundary-pageBytes))/4]=w[2];
+        }
+        CHECK(packets[pixels].type==7 && packets[pixels].identifier==A8XX_PM4_CP_WAIT_MEM_WRITES &&
+              !packets[pixels].payload_words);
+        CHECK(matches(data));
+        for(size_t at:{first-1,pageWords-1,pageWords,first+pixels}) {
+            data[at]^=1;
+            CHECK(!matches(data));
+            data[at]^=1;
+        }
+    }
     /* the 2D fill of V9c */
     const size_t n=A830SelfTest::blitWords(0x30001000,4096,0xC9C9C9C9u,out,512);
     EXPECT(n==38);
