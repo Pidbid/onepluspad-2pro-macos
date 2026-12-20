@@ -16,9 +16,19 @@ for part in include src; do
 done
 export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export MACOSX_DEPLOYMENT_TARGET=26.0
-# Use native arm64e for both std and the bridge; the mixed arm64/PAC shim is not linked.
+# Match the tablet's Clang arm64e indirect-call ABI for both Rust and std.
+# The built-in target triple alone leaves target_abi empty.
 triple=arm64e-apple-darwin
-RUSTC_BOOTSTRAP=1 RUSTFLAGS='-D warnings' cargo build --release --locked --target "$triple" \
+export RUSTC_BOOTSTRAP=1
+python3 - "$root" "$out/$triple.json" <<'PY'
+import runpy, subprocess, sys
+from pathlib import Path
+spec = runpy.run_path(str(Path(sys.argv[1]) / 'tools/build-support/metal.py'))['_write_arm64e_target_spec']
+chain = subprocess.check_output(['rustup', 'show', 'active-toolchain'], text=True).split()[0]
+spec(chain, Path(sys.argv[2]))
+PY
+RUSTFLAGS='-D warnings -Zpointer-authentication=+calls,+return-addresses,+intrinsics,+indirect-gotos,+auth-traps' \
+    cargo build --release --locked --target "$out/$triple.json" -Zjson-target-spec \
     -Zbuild-std=std,panic_unwind -p native-metal-v2-ffi
 flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include)
 objc=objc/NativeAdrenoMetalV2
@@ -48,6 +58,6 @@ codesign --force --sign - --pagesize 4096 "$bundle"
 codesign --verify --strict "$bundle"
 shasum -a 256 "$plugin" | cut -d' ' -f1 > "$out/NativeAdrenoMetal.publish"
 xcrun clang++ -target arm64e-apple-macos26.0 -std=c++20 -fobjc-arc -Wall -Wextra -Werror \
-    "$root/tools/erhai-a830-probe.mm" -framework Metal -framework Foundation -framework IOKit \
+    "$root/tools/erhai-a830-probe.mm" -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
     -o "$out/erhai-a830-probe"
 codesign --verify --strict "$out/erhai-a830-probe"

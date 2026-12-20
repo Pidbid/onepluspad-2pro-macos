@@ -19,6 +19,7 @@ struct Stream {
     std::vector<Regs> launches;
     std::vector<std::vector<uint32_t>> writes, copies;
     std::vector<unsigned> fences;
+    bool cpReady = false;
     explicit Stream(const IB &ib) {
         Regs r;
         unsigned idle = 0;
@@ -35,12 +36,13 @@ struct Stream {
             const uint32_t n = h & 0x3fff;
             assert(i + n <= words.size());
             switch ((h >> 16) & 127) {
-            case 0x26: assert(!n); ++idle; break;
+            case 0x26: assert(!n); ++idle; cpReady = false; break;
+            case 0x13: assert(!n && idle); cpReady = true; break;
             case 0x12: assert(!n); break;
             case 0x46: assert(n >= 1); break;
             case 0x65: assert(n == 1 && words[i] == 12); break;
             case 0x3d: assert(n >= 3); writes.emplace_back(words.begin()+i, words.begin()+i+n); break;
-            case 0x75: assert(n == 5); copies.emplace_back(words.begin()+i, words.begin()+i+n); break;
+            case 0x75: assert(cpReady && n == 5); copies.emplace_back(words.begin()+i, words.begin()+i+n); break;
             case 0x2c:
                 assert(n == 1 && words[i] == 3);
                 assert(r.at(0x8500) == r.at(0x8c00) && !r.count(0x8400));

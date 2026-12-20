@@ -127,7 +127,11 @@ int main() {
     Scene g;
     g.pass.render_mode = NM_RENDER_MODE_GMEM;
     g.start(); g.bind(); g.triangle(); g.end();
-    assert(Stream(g.ib).events == std::vector<unsigned>({CCU_RESOLVE, CP_DRAW_INDX_OFFSET, CCU_RESOLVE}));
+    const Stream tile(g.ib);
+    assert(tile.events == std::vector<unsigned>({CCU_RESOLVE, CP_DRAW_INDX_OFFSET, CCU_RESOLVE}));
+    // A 128-wide target occupies two 96-pixel blocks. Resolve uses 32x16 units.
+    assert(tile.regs.at(0x88d3) == (8u << 16 | 6u));
+    assert(Stream(panel.ib).regs.at(0x88d3) == 0);
     g.pass.render_width = 127;
     assert(g.run(1, &g.pass, sizeof g.pass) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
 

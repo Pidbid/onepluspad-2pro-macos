@@ -372,6 +372,8 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     REG(GRAS_BIN_FOVEAT(A8XX, .dword = 0u));
     REG(RB_BIN_FOVEAT(A8XX, .dword = 0u));
     EMIT(ib.emit_bin_geometry(w, h, gmem, active, s.depthFormat != 0, stencil(s.depthFormat)));
+    // The resolve engine has its own bin stride, separate from MRT dimensions.
+    REG(RB_RESOLVE_CNTL_3(A8XX, .binw = w, .binh = h));
     REG(RB_BUFFER_CNTL(A8XX, .z_sysmem = !gmem, .s_sysmem = !gmem, .rt0_sysmem = !gmem,
         .rt1_sysmem = !gmem, .rt2_sysmem = !gmem, .rt3_sysmem = !gmem, .rt4_sysmem = !gmem,
         .rt5_sysmem = !gmem, .rt6_sysmem = !gmem, .rt7_sysmem = !gmem));
