@@ -1,0 +1,791 @@
+SPDX-License-Identifier: MIT
+Index validated AIR ranges once and share reflection without retaining function
+prototypes. Allocate compilation state on demand and transfer owned shader
+buffers to the function and PSO rather than copying their contents.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18,6 +18,7 @@
+ #include <atomic>
+ #include <deque>
+ #include <map>
++#include <memory>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -42,6 +43,7 @@
+ #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+ #define NM_V2_HAS_AIR_COMPILER 1
+ #include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
++#include "../../cpp/air-to-nir/include/air_to_nir/mtlb_parser.hpp"
+ #if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
+ #define NM_V2_HAS_AIR_CACHE 1
+ #include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
+@@ -4053,6 +4055,30 @@
+ }
+ @end
+ 
++// A function retains its entry and immutable library bytes, not the library
++// or a second, never-compiled function. Only reflection is mutable here.
++@interface NMV2LibraryEntry : NSObject {
++@public
++    NSString *_name;
++    MTLFunctionType _stage;
++    uint8_t _hash[32];
++    NMV2StitchGraphData *_stitchData;
++    uint32_t _bitcodeOffset;
++    uint32_t _bitcodeLength;
++    NSDictionary<NSString *, MTLFunctionConstant *> *_constants;
++    NSSet<NSNumber *> *_indices;
++}
++@end
++@implementation NMV2LibraryEntry
++@end
++
++#if NM_V2_HAS_AIR_COMPILER
++struct NMV2AirShader {
++    NmAirCompiledShader value{};
++    ~NMV2AirShader() { nm_air_shader_free(&value); }
++};
++#endif
++
+ @interface NMV2Function : NMV2Object <MTLFunction> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -4064,12 +4090,7 @@
+     BOOL _isStitched;
+     NMV2StitchGraphData *_stitchData;
+     MTLFunctionConstantValues *_constantValuesSnapshot;
+-    NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+-    NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+-    BOOL _hasFunctionConstantMetadata;
+-    // Library prototypes own reflection, not compilation or specialization state.
+-    // Hold only the prototype so a function remains usable after its library dies.
+-    NMV2Function *_constantMetadataOwner;
++    NMV2LibraryEntry *_entry;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+@@ -4124,7 +4145,7 @@
+     uint32_t _vsOutReg[4];
+     uint32_t _vsVpcDst[4];
+     NmV2FsPrefetchDesc _fsPrefetch;
+-    NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
++    std::unique_ptr<NMV2InlineSamplerSlot[]> _inlineSamplers;
+     uint32_t _inlineSamplerCount;
+     // Binding reflection bitmasks (#203.1 UBO vs SSBO, #203.4 R/W hazard tracking,
+     // Layer 2 FB fetch mask, #206 subgroup_size & argbuf slot detection).
+@@ -4140,13 +4161,11 @@
+     uint8_t _bitCodeHash[32];
+     uint8_t _fcHash[32];
+ #if NM_V2_HAS_AIR_COMPILER
+-    NmAirCompiledShader _airCompiled;
+-    BOOL _hasAirCompiled;
++    std::unique_ptr<NMV2AirShader> _airCompiled;
+ #endif
+ }
+ @property(copy, nullable) NSString *label;
+ - (const void *)bitCodeHash;
+-- (void)_ensureFunctionConstantMetadata;
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)_constantMetadataWithIndices:(NSSet<NSNumber *> * __autoreleasing *)indices;
+ @end
+ 
+@@ -4168,19 +4187,6 @@
+ @property(copy, nullable) NSString *label;
+ @end
+ 
+-// Library enumeration needs only a name, stage and digest. Most entries
+-// never need sampler tables, reflection storage or parsed constants.
+-@interface NMV2LibraryEntry : NSObject {
+-@public
+-    NSString *_name;
+-    MTLFunctionType _stage;
+-    uint8_t _hash[32];
+-    NMV2Function *_prototype;
+-}
+-@end
+-@implementation NMV2LibraryEntry
+-@end
+-
+ @interface NMV2Library : NMV2Object <MTLLibrary> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -7445,7 +7451,7 @@
+ 
+     if (effectiveCV && fn) {
+         NSSet<NSNumber *> *declIndices = nil;
+-        NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = [fn _constantMetadataWithIndices:&declIndices];
++        NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = nil;
+         std::map<uint32_t, NmAirFuncConstValue> fcByIndex;
+ 
+         SEL sIdx = NSSelectorFromString(@"index");
+@@ -7479,6 +7485,8 @@
+         SEL namSel = NSSelectorFromString(@"newNamedConstantArray");
+         if ([effectiveCV respondsToSelector:namSel]) {
+             NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, namSel));
++            // An empty specialization has no declarations to resolve.
++            if (arr.count) fcDict = [fn _constantMetadataWithIndices:&declIndices];
+             for (id item in arr) {
+                 if (![item respondsToSelector:sName] || ![item respondsToSelector:sType] ||
+                     ![item respondsToSelector:sData]) {
+@@ -7500,6 +7508,7 @@
+         SEL idxSel = NSSelectorFromString(@"newIndexedConstantArray");
+         if ([effectiveCV respondsToSelector:idxSel]) {
+             NSArray *arr = CFBridgingRelease(((void *(*)(id, SEL))objc_msgSend)(effectiveCV, idxSel));
++            if (arr.count && !fcDict) [fn _constantMetadataWithIndices:&declIndices];
+             for (id item in arr) {
+                 if (![item respondsToSelector:sIdx] || ![item respondsToSelector:sType] ||
+                     ![item respondsToSelector:sData]) {
+@@ -7529,8 +7538,26 @@
+     return YES;
+ }
+ 
++// Both C ABI requests accept raw LLVM bitcode. Use the range from the
++// validated archive only for an exact name match; leave wrapper verification
++// and ambiguous symbol resolution to the archive path.
++template<class Request>
++static void nm_v2_air_source(NMV2Function *fn, uint32_t flags, Request &req) {
++    NMV2LibraryEntry *entry = fn->_entry;
++    const auto *bytes = static_cast<const uint8_t *>(fn->_metallibData.bytes);
++    if (entry->_bitcodeLength && !(flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) &&
++        ![entry->_name hasSuffix:@".MTL_VISIBLE_FN_REF"]) {
++        req.bitcode_bytes = bytes + entry->_bitcodeOffset;
++        req.bitcode_size = entry->_bitcodeLength;
++    } else {
++        req.metallib_bytes = bytes;
++        req.metallib_size = fn->_metallibData.length;
++    }
++}
++
+ // Pointer-stable backing storage for C ABI v3 NmAirLinkedFunction / NmAirStitchGraph arrays.
+ struct AirLinkedCompileBundle {
++    uint32_t flags;
+     std::deque<std::string> strings;
+     std::deque<std::vector<NmAirFuncConstValue>> fcArrays;
+     std::deque<std::vector<NmAirStitchArg>> argArrays;
+@@ -7580,8 +7607,7 @@
+         }
+         NmAirLinkedFunction al{};
+         al.symbol_name = internNS(effSym);
+-        al.metallib_bytes = (const uint8_t *)lf->_metallibData.bytes;
+-        al.metallib_size = lf->_metallibData.length;
++        nm_v2_air_source(lf, flags, al);
+         al.entry_name = internNS(lf->_name);
+         if (lf->_constantValuesSnapshot) {
+             fcArrays.emplace_back();
+@@ -7666,7 +7692,6 @@
+ // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st`, never `st` -> `fn`) with fast-path
+ // reuse so concurrent pipeline creations sharing one MTLFunction never race or double-free.
+ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+-                                          MTLFunctionConstantValues *constantValues,
+                                           MTLLinkedFunctions *linkedFunctions,
+                                           BOOL allowDeferOnMissingLinked,
+                                           BOOL forceFsDescSet1,
+@@ -7686,7 +7711,8 @@
+     }
+ 
+     uint32_t missingLinked = 0;
+-    NSArray<NMV2Function *> *resolvedLinked =
++    // The C ABI borrows the linked functions' data until compilation returns.
++    __attribute__((objc_precise_lifetime)) NSArray<NMV2Function *> *resolvedLinked =
+         nm_v2_collect_linked_functions(linkedFunctions, nullptr, &missingLinked);
+     if (missingLinked > 0) {
+         if (error) {
+@@ -7699,24 +7725,29 @@
+     @synchronized(fn) {
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+-        if (!constantValues && resolvedLinked.count == 0 &&
+-            fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
++        if (resolvedLinked.count == 0 &&
++            fn->_airCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+             return YES;
+         }
+ 
+-        MTLFunctionConstantValues *effectiveCV =
+-            constantValues ? [constantValues copy] : fn->_constantValuesSnapshot;
+         std::vector<NmAirFuncConstValue> fcBuf;
+         uint8_t localFcHash[32]{};
+         if (hasBitcode) {
+-            if (!nm_v2_extract_fc_values(fn, effectiveCV, fcBuf, localFcHash, error)) {
++            if (!nm_v2_extract_fc_values(fn, fn->_constantValuesSnapshot, fcBuf, localFcHash, error)) {
+                 return NO;
+             }
+         } else {
+             CC_SHA256("", 0, localFcHash);
+         }
+ 
++        NmAirCompileRequest req{};
++        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
++        if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
++            // Keep fragment and vertex descriptors in separate sets.
++            req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
++        }
+         AirLinkedCompileBundle bundle;
++        bundle.flags = req.flags;
+         if (hasStitch) {
+             NSString *entrySym =
+                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+@@ -7731,22 +7762,14 @@
+             }
+         }
+ 
+-        NmAirCompileRequest req{};
+         if (hasBitcode) {
+-            req.metallib_bytes = (const uint8_t *)fn->_metallibData.bytes;
+-            req.metallib_size = fn->_metallibData.length;
++            nm_v2_air_source(fn, req.flags, req);
+             req.function_name = fn->_name.UTF8String;
+         } else {
+             NSString *entrySym =
+                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+             req.function_name = bundle.internNS(entrySym);
+         }
+-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+-        if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+-            // Phase 3 Layer 8A: Isolate Fragment bindless descriptors in desc_set=1 (SP_GFX_BINDLESS_BASE[1])
+-            // so VS [[buffer(0)]]/[[texture(0)]] and FS [[buffer(0)]]/[[texture(0)]] NEVER collide!
+-            req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+-        }
+         req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
+         req.func_constant_count = (uint32_t)fcBuf.size();
+         req.linked_functions = bundle.linkedFuncs.empty() ? nullptr : bundle.linkedFuncs.data();
+@@ -7754,7 +7777,8 @@
+         req.stitched_functions = bundle.stitchedGraphs.empty() ? nullptr : bundle.stitchedGraphs.data();
+         req.stitched_function_count = (uint32_t)bundle.stitchedGraphs.size();
+ 
+-        NmAirCompiledShader compiled{};
++        auto shader = std::make_unique<NMV2AirShader>();
++        NmAirCompiledShader &compiled = shader->value;
+         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+ #if NM_V2_HAS_AIR_CACHE
+         const char *cacheDir = nm_v2_air_cache_dir();
+@@ -7800,17 +7824,12 @@
+             // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
+             // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
+             // attaches MTLLinkedFunctions. Retain FCs & defer cleanly without failing or spamming logs!
+-            nm_air_shader_free(&compiled);
+-            if (effectiveCV) {
+-                fn->_constantValuesSnapshot = effectiveCV;
+-            }
+             memcpy(fn->_fcHash, localFcHash, 32);
+             if (outDeferred) *outDeferred = YES;
+             return YES;
+         }
+         if (ast == NM_AIR_OK && (compiled.reflection.chip_id != st->_devInfo.chip_id ||
+                                  (compiled.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE))) {
+-            nm_air_shader_free(&compiled);
+             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"IR3 target incompatible with Adreno 830");
+             return NO;
+         }
+@@ -7821,16 +7840,10 @@
+             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d detail=%s",
+                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
+                             (int)ast, detail.UTF8String ?: "");
+-            nm_air_shader_free(&compiled);
+             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
+             return NO;
+         }
+ 
+-        if (fn->_hasAirCompiled) {
+-            nm_air_shader_free(&fn->_airCompiled);
+-            fn->_hasAirCompiled = NO;
+-        }
+-        fn->_airCompiled = compiled;
+         memcpy(fn->_fcHash, localFcHash, 32);
+ 
+         const NmAirReflection &r = compiled.reflection;
+@@ -7861,7 +7874,13 @@
+         }
+ 
+         if (r.imm_words && r.imm_word_count > 0) {
+-            fn->_immWordsData = [NSData dataWithBytes:r.imm_words length:(size_t)r.imm_word_count * 4u];
++            // Both the compiler and cache loader return separate malloc
++            // buffers. Move them to ARC; PSOs can outlive their functions.
++            fn->_immWordsData = [[NSData alloc] initWithBytesNoCopy:r.imm_words
++                                                            length:(size_t)r.imm_word_count * 4u
++                                                      freeWhenDone:YES];
++            compiled.reflection.imm_words = nullptr;
++            compiled.reflection.imm_word_count = 0;
+             fn->_immConstOffsetVec4 = r.imm_const_offset_vec4;
+         } else {
+             fn->_immWordsData = nil;
+@@ -7974,6 +7993,8 @@
+         }
+ 
+         fn->_inlineSamplerCount = 0;
++        const uint32_t capacity = std::min(r.inline_sampler_count, kNMV2MaxInlineSamplers);
++        fn->_inlineSamplers = capacity ? std::make_unique<NMV2InlineSamplerSlot[]>(capacity) : nullptr;
+         for (uint32_t i = 0; i < r.inline_sampler_count && fn->_inlineSamplerCount < kNMV2MaxInlineSamplers; ++i) {
+             const NmAirInlineSamplerInfo &is = r.inline_samplers[i];
+             if (is.desc_slot < NM_A830_SLOT_INLINE_SAMP_BASE ||
+@@ -8000,21 +8021,21 @@
+             }
+         }
+ 
+-        // Publish compiled bytecode & ready flag LAST while holding @synchronized(fn).
+-        if (effectiveCV) {
+-            fn->_constantValuesSnapshot = effectiveCV;
+-        }
+-        fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
+-        fn->_hasAirCompiled = YES;
++        // Publish the result last while holding @synchronized(fn).
++        fn->_ir3Bytecode = [[NSData alloc] initWithBytesNoCopy:compiled.ir3_bytes
++                                                       length:compiled.ir3_byte_count
++                                                 freeWhenDone:YES];
++        compiled.ir3_bytes = nullptr;
++        compiled.ir3_byte_count = 0;
++        fn->_airCompiled = std::move(shader);
+         return YES;
+     }
+ }
+ 
+ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
+-                                       MTLFunctionConstantValues *constantValues,
+                                        MTLLinkedFunctions *linkedFunctions,
+                                        NSError **error) {
+-    return nm_v2_compile_air_function_ex(st, fn, constantValues, linkedFunctions, NO, NO, nullptr, error);
++    return nm_v2_compile_air_function_ex(st, fn, linkedFunctions, NO, NO, nullptr, error);
+ }
+ #endif
+ 
+@@ -8069,62 +8090,52 @@
+ - (NSInteger)patchControlPointCount { return 0; }
+ - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+-- (void)_ensureFunctionConstantMetadata {
+-    @synchronized(self) {
+-        if (_hasFunctionConstantMetadata) return;
+-        if (!_metallibData || _metallibData.length == 0 || !_name || _name.length == 0) {
+-            _functionConstantsDictionary = @{};
+-            _declaredFunctionConstantIndices = [NSSet set];
+-            _hasFunctionConstantMetadata = YES;
+-            return;
+-        }
++- (NSDictionary<NSString *, MTLFunctionConstant *> *)_constantMetadataWithIndices:(NSSet<NSNumber *> * __autoreleasing *)indices {
++    @synchronized(_entry) {
++        if (!_entry->_constants) {
+ #if NM_V2_HAS_AIR_COMPILER
+-        NmAirFuncConstInfo *fcs = nullptr;
+-        uint32_t count = 0;
+-        const NmAirStatus st = nm_air_metallib_list_function_constants(
+-            (const uint8_t *)_metallibData.bytes, _metallibData.length, _name.UTF8String, &fcs, &count);
+-        if (st == NM_AIR_OK) {
+-            NSMutableDictionary<NSString *, MTLFunctionConstant *> *dict =
+-                [[NSMutableDictionary alloc] initWithCapacity:count];
+-            NSMutableSet<NSNumber *> *indices = [[NSMutableSet alloc] initWithCapacity:count];
+-            for (uint32_t i = 0; i < count && fcs != nullptr; ++i) {
+-                [indices addObject:@(fcs[i].index)];
+-                NSString *fcName = (fcs[i].name[0] != '\0')
+-                    ? [NSString stringWithUTF8String:fcs[i].name]
+-                    : @"";
+-                NMV2FunctionConstant *fc = [[NMV2FunctionConstant alloc] init];
+-                fc->_name = fcName;
+-                fc->_type = nm_v2_unmap_air_fc_type(fcs[i].type);
+-                fc->_index = fcs[i].index;
+-                fc->_required = (fcs[i].required != 0);
+-                if (fcName.length > 0) {
+-                    dict[fcName] = fc;
++            NmAirFuncConstInfo *fcs = nullptr;
++            uint32_t count = 0;
++            if (_metallibData.length) {
++                const auto *bytes = static_cast<const uint8_t *>(_metallibData.bytes);
++                const bool indexed = _entry->_bitcodeLength != 0;
++                const NmAirStatus st = nm_air_metallib_list_function_constants(
++                    indexed ? bytes + _entry->_bitcodeOffset : bytes,
++                    indexed ? _entry->_bitcodeLength : _metallibData.length, _name.UTF8String, &fcs, &count);
++                if (st != NM_AIR_OK) {
++                    // Do not publish transient failures as an empty declaration set.
++                    if (indices) *indices = nil;
++                    return @{};
+                 }
+             }
+-            if (fcs) nm_air_metallib_free_function_constants(fcs);
+-            _functionConstantsDictionary = [dict copy];
+-            _declaredFunctionConstantIndices = [indices copy];
+-            _hasFunctionConstantMetadata = YES;
+-            return;
+-        }
+-        // Pass D2 P2: Do not permanently cache transient query failure as empty metadata.
+-        _functionConstantsDictionary = @{};
+-        _declaredFunctionConstantIndices = nil;
+-        return;
++            if (count) {
++                NSMutableDictionary *dict = [[NSMutableDictionary alloc] initWithCapacity:count];
++                NSMutableSet *declared = [[NSMutableSet alloc] initWithCapacity:count];
++                for (uint32_t i = 0; i < count; ++i) {
++                    [declared addObject:@(fcs[i].index)];
++                    NSString *name = [NSString stringWithUTF8String:fcs[i].name];
++                    if (!name.length) continue;
++                    NMV2FunctionConstant *fc = [[NMV2FunctionConstant alloc] init];
++                    fc->_name = name;
++                    fc->_type = nm_v2_unmap_air_fc_type(fcs[i].type);
++                    fc->_index = fcs[i].index;
++                    fc->_required = (fcs[i].required != 0);
++                    dict[name] = fc;
++                }
++                nm_air_metallib_free_function_constants(fcs);
++                _entry->_constants = [dict copy];
++                _entry->_indices = [declared copy];
++            } else
+ #endif
+-        _functionConstantsDictionary = @{};
+-        _declaredFunctionConstantIndices = nil;
+-        _hasFunctionConstantMetadata = YES;
++            {
++                _entry->_constants = @{};
++                _entry->_indices = [NSSet set];
++            }
++        }
++        if (indices) *indices = _entry->_indices;
++        return _entry->_constants;
+     }
+ }
+-- (NSDictionary<NSString *, MTLFunctionConstant *> *)_constantMetadataWithIndices:(NSSet<NSNumber *> * __autoreleasing *)indices {
+-    NMV2Function *owner = _constantMetadataOwner ?: self;
+-    [owner _ensureFunctionConstantMetadata];
+-    @synchronized(owner) {
+-        if (indices) *indices = owner->_declaredFunctionConstantIndices;
+-        return owner->_functionConstantsDictionary ?: @{};
+-    }
+-}
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+     return [self _constantMetadataWithIndices:nullptr];
+ }
+@@ -8142,14 +8153,6 @@
+ - (id)returnType { return nil; }
+ - (id)debugInstrumentationData { return nil; }
+ - (const void *)bitCodeHash { return _bitCodeHash; }
+-- (void)dealloc {
+-#if NM_V2_HAS_AIR_COMPILER
+-    if (_hasAirCompiled) {
+-        nm_air_shader_free(&_airCompiled);
+-        _hasAirCompiled = NO;
+-    }
+-#endif
+-}
+ @end
+ 
+ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+@@ -8171,23 +8174,17 @@
+ - (NSString *)overrideTriple { return _overrideTriple; }
+ - (void)setOverrideTriple:(NSString *)triple { _overrideTriple = [triple copy]; }
+ - (id)libraryIdentifier { return nil; }
+-- (NMV2Function *)_prototypeForName:(NSString *)name {
+-    NMV2LibraryEntry *entry = _functions[name];
+-    if (!entry) return nil;
+-    // Publish once per symbol. Constant metadata is still shared by the
+-    // prototype, while each specialization gets its own compilation state.
+-    @synchronized(entry) {
+-        if (!entry->_prototype) {
+-            NMV2Function *fn = [[NMV2Function alloc] init];
+-            fn->_device = _device;
+-            fn->_name = entry->_name;
+-            fn->_functionType = entry->_stage;
+-            fn->_metallibData = _metallibData;
+-            memcpy(fn->_bitCodeHash, entry->_hash, sizeof(entry->_hash));
+-            entry->_prototype = fn;
+-        }
+-        return entry->_prototype;
+-    }
++- (NMV2Function *)_newFunctionWithEntry:(NMV2LibraryEntry *)entry {
++    NMV2Function *fn = [[NMV2Function alloc] init];
++    fn->_device = _device;
++    fn->_entry = entry;
++    fn->_name = entry->_name;
++    fn->_functionType = entry->_stage;
++    fn->_metallibData = _metallibData;
++    fn->_stitchData = entry->_stitchData;
++    fn->_isStitched = (entry->_stitchData != nil);
++    memcpy(fn->_bitCodeHash, entry->_hash, sizeof(entry->_hash));
++    return fn;
+ }
+ - (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {
+     return [self newFunctionWithName:name];
+@@ -8195,23 +8192,8 @@
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+-    NMV2Function *proto = [self _prototypeForName:functionName];
+-    if (!proto) return nil;
+-    if (proto->_ir3Bytecode.length > 0) return proto;
+-#if NM_V2_HAS_AIR_COMPILER
+-    NMV2Function *fn = [[NMV2Function alloc] init];
+-    fn->_device = _device;
+-    fn->_name = [proto->_name copy];
+-    fn->_functionType = proto->_functionType;
+-    fn->_metallibData = _metallibData;
+-    fn->_isStitched = proto->_isStitched;
+-    fn->_stitchData = proto->_stitchData;
+-    memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+-    fn->_constantMetadataOwner = proto;
+-    return fn;
+-#else
+-    return proto;
+-#endif
++    NMV2LibraryEntry *entry = _functions[functionName];
++    return entry ? [self _newFunctionWithEntry:entry] : nil;
+ }
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName
+                         constantValues:(MTLFunctionConstantValues *)constantValues
+@@ -8220,8 +8202,8 @@
+         if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"functionName is nil");
+         return nil;
+     }
+-    NMV2Function *proto = [self _prototypeForName:functionName];
+-    if (!proto) {
++    NMV2LibraryEntry *entry = _functions[functionName];
++    if (!entry) {
+         if (error) {
+             *error = nm_make_library_error(
+                 MTLLibraryErrorFunctionNotFound,
+@@ -8231,16 +8213,8 @@
+     }
+ #if NM_V2_HAS_AIR_COMPILER
+     NMV2DeviceState *st = nm_v2_state(_device);
+-    NMV2Function *fn = [[NMV2Function alloc] init];
+-    fn->_device = _device;
+-    fn->_name = [proto->_name copy];
+-    fn->_functionType = proto->_functionType;
+-    fn->_metallibData = _metallibData;
+-    fn->_isStitched = proto->_isStitched;
+-    fn->_stitchData = proto->_stitchData;
+-    fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
+-    memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+-    fn->_constantMetadataOwner = proto;
++    NMV2Function *fn = [self _newFunctionWithEntry:entry];
++    fn->_constantValuesSnapshot = [constantValues copy];
+ 
+     // Stage B Run #8 (#385.1): Visible, intersection, and stitched functions are NOT standalone
+     // GPU entry points — validate & snapshot their function constants + fcHash for later inlining
+@@ -8261,7 +8235,7 @@
+     // references linked/visible callees (NM_AIR_ERR_MISSING_LINKED_FUNCTION) that will be supplied
+     // at newRenderPipelineStateWithDescriptor: / newComputePipelineStateWithDescriptor: time!
+     BOOL deferred = NO;
+-    if (!nm_v2_compile_air_function_ex(st, fn, constantValues, nil, YES, NO, &deferred, error)) {
++    if (!nm_v2_compile_air_function_ex(st, fn, nil, YES, NO, &deferred, error)) {
+         return nil;
+     }
+     return fn;
+@@ -17564,12 +17538,15 @@
+         return nil;
+     }
+ #if NM_V2_HAS_AIR_COMPILER
+-    NmAirFunctionDesc *funcs = nullptr;
+-    uint32_t count = 0;
+-    const NmAirStatus st = nm_air_metallib_list_functions(
+-        (const uint8_t *)data.bytes, data.length, 0, &funcs, &count);
+-    if (st != NM_AIR_OK || !funcs || count == 0) {
+-        if (funcs) nm_air_metallib_free_functions(funcs);
++    // Index the immutable snapshot once. The archive's views are temporary;
++    // each entry keeps only a range in the original MTLB/FAT32 data.
++    NSData *storage = [data copy];
++    const auto *bytes = static_cast<const uint8_t *>(storage.bytes);
++    nm::air::MtlbArchive archive;
++    std::string detail;
++    const bool valid = nm::air::parse_mtlb(bytes, storage.length, false, archive, detail);
++    if (!valid || archive.functions.empty()) {
++        const NmAirStatus st = valid ? NM_AIR_OK : NM_AIR_ERR_INVALID_MTLB;
+         if (error) {
+             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                    [NSString stringWithFormat:@"nm_air_metallib_list_functions failed (status=%d)", (int)st]);
+@@ -17578,23 +17555,32 @@
+     }
+     NMV2Library *lib = [[NMV2Library alloc] init];
+     lib->_device = (id<MTLDevice>)self;
+-    lib->_metallibData = [data copy];
+-    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
+-    for (uint32_t i = 0; i < count; ++i) {
+-        NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
++    lib->_metallibData = storage;
++    lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:archive.functions.size()];
++    for (const auto &f : archive.functions) {
++        // Keep the C ABI's bounded, NUL-terminated enumeration semantics.
++        const size_t len = strnlen(f.name.c_str(), sizeof(NmAirFunctionDesc::name) - 1u);
++        NSString *fnName = [[NSString alloc] initWithBytes:f.name.data() length:len encoding:NSUTF8StringEncoding];
+         if (!fnName || fnName.length == 0) continue;
+         NMV2LibraryEntry *entry = [[NMV2LibraryEntry alloc] init];
+         entry->_name = fnName;
+-        switch (funcs[i].stage) {
++        switch (f.type) {
+             case NM_AIR_STAGE_VERTEX:   entry->_stage = MTLFunctionTypeVertex; break;
+             case NM_AIR_STAGE_FRAGMENT: entry->_stage = MTLFunctionTypeFragment; break;
+             case NM_AIR_STAGE_COMPUTE:  entry->_stage = MTLFunctionTypeKernel; break;
+             default:                    entry->_stage = MTLFunctionTypeVisible; break;
+         }
+-        memcpy(entry->_hash, funcs[i].sha256, sizeof(entry->_hash));
++        memcpy(entry->_hash, f.sha256, sizeof(entry->_hash));
++        // Enumeration is last-wins, whereas archive lookup is first-wins.
++        // For duplicates or lossy names, keep using that lookup. The parser
++        // caps the entire container at 512 MiB, including all FAT slices.
++        if (f.has_bitcode && len == f.name.size() && !lib->_functions[fnName] &&
++            f.name == fnName.UTF8String) {
++            entry->_bitcodeOffset = static_cast<uint32_t>(f.bitcode_ptr - bytes);
++            entry->_bitcodeLength = static_cast<uint32_t>(f.bitcode_size);
++        }
+         lib->_functions[fnName] = entry;
+     }
+-    nm_air_metallib_free_functions(funcs);
+     if (lib->_functions.count == 0) {
+         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"metallib contained zero valid functions");
+         return nil;
+@@ -17925,16 +17911,12 @@
+         if (!gd) {
+             return nil;
+         }
+-        NMV2Function *fn = [[NMV2Function alloc] init];
+-        fn->_device = (id<MTLDevice>)self;
+-        fn->_name = [gd->_symbolName copy];
+-        fn->_functionType = MTLFunctionTypeVisible;
+-        fn->_isStitched = YES;
+-        fn->_stitchData = gd;
+-        memcpy(fn->_bitCodeHash, hash32, 32);
+         NMV2LibraryEntry *entry = [[NMV2LibraryEntry alloc] init];
+-        entry->_prototype = fn;
+-        lib->_functions[fn->_name] = entry;
++        entry->_name = [gd->_symbolName copy];
++        entry->_stage = MTLFunctionTypeVisible;
++        entry->_stitchData = gd;
++        memcpy(entry->_hash, hash32, sizeof(entry->_hash));
++        lib->_functions[entry->_name] = entry;
+     }
+     return lib;
+ #else
+@@ -18046,7 +18028,7 @@
+     fn->_isStitched = src->_isStitched;
+     fn->_stitchData = src->_stitchData;
+     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+-    fn->_constantMetadataOwner = src->_constantMetadataOwner;
++    fn->_entry = src->_entry;
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     return fn;
+@@ -18079,14 +18061,14 @@
+     const BOOL needsLinkedRecompile = (resolvedLinked.count > 0 && missingLinked == 0 && hasAirSource);
+     if (needsLinkedRecompile) {
+         NMV2Function *linkedFn = nm_v2_clone_function_for_compile(fn);
+-        if (!nm_v2_compile_air_function(st, linkedFn, nil, linkedFunctions, error)) {
++        if (!nm_v2_compile_air_function(st, linkedFn, linkedFunctions, error)) {
+             return nil;
+         }
+         fn = linkedFn;
+     } else if (hasAirSource) {
+         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
+         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
+-        if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error)) {
++        if (!nm_v2_compile_air_function(st, fn, linkedFunctions, error)) {
+             return nil;
+         }
+     }
+@@ -18133,7 +18115,7 @@
+         const uint32_t isCnt = std::min(fn->_inlineSamplerCount, kNMV2MaxInlineSamplers);
+         CC_SHA256_Update(&ctx, &isCnt, (CC_LONG)sizeof(isCnt));
+         if (isCnt > 0u) {
+-            CC_SHA256_Update(&ctx, fn->_inlineSamplers, (CC_LONG)(isCnt * sizeof(NMV2InlineSamplerSlot)));
++            CC_SHA256_Update(&ctx, fn->_inlineSamplers.get(), (CC_LONG)(isCnt * sizeof(NMV2InlineSamplerSlot)));
+         }
+         const uint32_t immLen = (uint32_t)fn->_immWordsData.length;
+         CC_SHA256_Update(&ctx, &immLen, (CC_LONG)sizeof(immLen));
+@@ -18196,7 +18178,7 @@
+ 
+     BOOL isAirCompiled = NO;
+ #if NM_V2_HAS_AIR_COMPILER
+-    isAirCompiled = fn->_hasAirCompiled;
++    isAirCompiled = (fn->_airCompiled != nullptr);
+ #endif
+     NMV2ComputePipelineState *pso = [[NMV2ComputePipelineState alloc] init];
+     pso->_device = (id<MTLDevice>)self;
+@@ -18387,22 +18369,22 @@
+         (vsFn->_isStitched && vsFn->_stitchData != nil && !vsFn->_stitchData->_nodes.empty());
+     if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
+         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error)) return nil;
++        if (!nm_v2_compile_air_function(st, linkedVs, descriptor.vertexLinkedFunctions, error)) return nil;
+         vsFn = linkedVs;
+     } else if (vsHasAirSource) {
+         // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+-        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error)) return nil;
++        if (!nm_v2_compile_air_function(st, vsFn, descriptor.vertexLinkedFunctions, error)) return nil;
+     }
+     const BOOL fsHasAirSource =
+         (fsFn->_metallibData && fsFn->_metallibData.length > 0) ||
+         (fsFn->_isStitched && fsFn->_stitchData != nil && !fsFn->_stitchData->_nodes.empty());
+     if (fsResolvedLinked.count > 0 && fsMissingLinked == 0 && fsHasAirSource) {
+         NMV2Function *linkedFs = nm_v2_clone_function_for_compile(fsFn);
+-        if (!nm_v2_compile_air_function_ex(st, linkedFs, nil, descriptor.fragmentLinkedFunctions,
++        if (!nm_v2_compile_air_function_ex(st, linkedFs, descriptor.fragmentLinkedFunctions,
+                                            NO, YES, nullptr, error)) return nil;
+         fsFn = linkedFs;
+     } else if (fsHasAirSource) {
+-        if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
++        if (!nm_v2_compile_air_function_ex(st, fsFn, descriptor.fragmentLinkedFunctions,
+                                            NO, YES, nullptr, error)) return nil;
+     }
+ #else
+@@ -18441,8 +18423,8 @@
+             // falling back to a*4 (which collides with VERTEX_ID in r0.x).
+             uint32_t attrDstRegid = (uint32_t)(a * 4u);
+ #if NM_V2_HAS_AIR_COMPILER
+-            if (vsFn->_hasAirCompiled) {
+-                const NmAirReflection &vr = vsFn->_airCompiled.reflection;
++            if (vsFn->_airCompiled) {
++                const NmAirReflection &vr = vsFn->_airCompiled->value.reflection;
+                 BOOL foundAttr = NO;
+                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
+                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
+@@ -18637,11 +18619,11 @@
+         const uint32_t fsIsCnt = std::min(fsFn->_inlineSamplerCount, kNMV2MaxInlineSamplers);
+         CC_SHA256_Update(&ctx, &vsIsCnt, (CC_LONG)sizeof(vsIsCnt));
+         if (vsIsCnt > 0u) {
+-            CC_SHA256_Update(&ctx, vsFn->_inlineSamplers, (CC_LONG)(vsIsCnt * sizeof(NMV2InlineSamplerSlot)));
++            CC_SHA256_Update(&ctx, vsFn->_inlineSamplers.get(), (CC_LONG)(vsIsCnt * sizeof(NMV2InlineSamplerSlot)));
+         }
+         CC_SHA256_Update(&ctx, &fsIsCnt, (CC_LONG)sizeof(fsIsCnt));
+         if (fsIsCnt > 0u) {
+-            CC_SHA256_Update(&ctx, fsFn->_inlineSamplers, (CC_LONG)(fsIsCnt * sizeof(NMV2InlineSamplerSlot)));
++            CC_SHA256_Update(&ctx, fsFn->_inlineSamplers.get(), (CC_LONG)(fsIsCnt * sizeof(NMV2InlineSamplerSlot)));
+         }
+         CC_SHA256_Update(&ctx, &fsFn->_fsPrefetch, (CC_LONG)sizeof(fsFn->_fsPrefetch));
+         const uint32_t linkMetaWords[34] = {
+@@ -18668,19 +18650,19 @@
+         CC_SHA256_Update(&ctx, vsFn->_vsVpcDst, (CC_LONG)sizeof(vsFn->_vsVpcDst));
+         CC_SHA256_Update(&ctx, fsFn->_fsIjRegid, (CC_LONG)sizeof(fsFn->_fsIjRegid));
+ #if NM_V2_HAS_AIR_COMPILER
+-        if (vsFn->_hasAirCompiled) {
+-            const uint32_t voCnt = vsFn->_airCompiled.reflection.output_count;
++        if (vsFn->_airCompiled) {
++            const uint32_t voCnt = vsFn->_airCompiled->value.reflection.output_count;
+             CC_SHA256_Update(&ctx, &voCnt, (CC_LONG)sizeof(voCnt));
+-            if (voCnt > 0u && vsFn->_airCompiled.reflection.outputs) {
+-                CC_SHA256_Update(&ctx, vsFn->_airCompiled.reflection.outputs,
++            if (voCnt > 0u && vsFn->_airCompiled->value.reflection.outputs) {
++                CC_SHA256_Update(&ctx, vsFn->_airCompiled->value.reflection.outputs,
+                                  (CC_LONG)(voCnt * sizeof(NmAirIoSlot)));
+             }
+         }
+-        if (fsFn->_hasAirCompiled) {
+-            const uint32_t fiCnt = fsFn->_airCompiled.reflection.input_count;
++        if (fsFn->_airCompiled) {
++            const uint32_t fiCnt = fsFn->_airCompiled->value.reflection.input_count;
+             CC_SHA256_Update(&ctx, &fiCnt, (CC_LONG)sizeof(fiCnt));
+-            if (fiCnt > 0u && fsFn->_airCompiled.reflection.inputs) {
+-                CC_SHA256_Update(&ctx, fsFn->_airCompiled.reflection.inputs,
++            if (fiCnt > 0u && fsFn->_airCompiled->value.reflection.inputs) {
++                CC_SHA256_Update(&ctx, fsFn->_airCompiled->value.reflection.inputs,
+                                  (CC_LONG)(fiCnt * sizeof(NmAirIoSlot)));
+             }
+         }
+@@ -18854,10 +18836,10 @@
+     }
+ 
+ #if NM_V2_HAS_AIR_COMPILER
+-    if (vsFn->_hasAirCompiled && fsFn->_hasAirCompiled) {
++    if (vsFn->_airCompiled && fsFn->_airCompiled) {
+         NmAirVsFsLinkage link{};
+-        const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection,
+-                                                      &fsFn->_airCompiled.reflection, &link);
++        const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled->value.reflection,
++                                                      &fsFn->_airCompiled->value.reflection, &link);
+         if (linkSt != NM_AIR_OK) {
+             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
+             nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
