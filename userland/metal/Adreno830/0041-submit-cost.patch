@@ -1,0 +1,160 @@
+SPDX-License-Identifier: MIT
+Allocate optional command-buffer lists on first use and hand off drained batches without copying.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9317,14 +9317,7 @@
+     cb->_queue = self;
+     cb->_status = MTLCommandBufferStatusNotEnqueued;
+     cb->_retainedReferences = YES;
+-    cb->_userDictionary = [[NSMutableDictionary alloc] init];
+-    cb->_scheduledHandlers = [[NSMutableArray alloc] init];
+-    cb->_completedHandlers = [[NSMutableArray alloc] init];
+-    cb->_presentedDrawables = [[NSMutableArray alloc] init];
+-    cb->_pendingEventWaits = [[NSMutableArray alloc] init];
+-    cb->_pendingEventSignals = [[NSMutableArray alloc] init];
+-    cb->_segments = [[NSMutableArray alloc] init];
+-    cb->_curBatchShadowSyncs = [[NSMutableArray alloc] init];
++    // Optional lists stay nil until first use under the command buffer lock.
+     cb->_retainedObjects = [[NSMutableArray alloc] init];
+     cb->_waitCond = [[NSCondition alloc] init];
+     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
+@@ -9487,8 +9480,9 @@
+             NSArray<MTLCommandBufferHandler> *batch = nil;
+             @synchronized(self) {
+                 if (_completedHandlers.count > 0) {
+-                    batch = [_completedHandlers copy];
+-                    [_completedHandlers removeAllObjects];
++                    // Detach before invoking callbacks. Reentrant additions start a new batch.
++                    batch = _completedHandlers;
++                    _completedHandlers = nil;
+                 } else {
+                     _compHandlersSealed = YES;
+                     _compDrainerActive = NO;
+@@ -9536,8 +9530,8 @@
+             NSArray<MTLCommandBufferHandler> *batch = nil;
+             @synchronized(self) {
+                 if (_scheduledHandlers.count > 0) {
+-                    batch = [_scheduledHandlers copy];
+-                    [_scheduledHandlers removeAllObjects];
++                    batch = _scheduledHandlers;
++                    _scheduledHandlers = nil;
+                 } else {
+                     _schedHandlersSealed = YES;
+                     _schedDrainerActive = NO;
+@@ -9570,6 +9564,7 @@
+     BOOL launchDrainer = NO;
+     dispatch_queue_t cbQ = nil;
+     @synchronized(self) {
++        if (!_scheduledHandlers) _scheduledHandlers = [[NSMutableArray alloc] init];
+         [_scheduledHandlers addObject:copied];
+         if (_schedHandlersSealed && !_schedDrainerActive) {
+             // Post-seal late handler: keep strict per-CB FIFO even on concurrent custom `compQ`
+@@ -9589,6 +9584,7 @@
+     BOOL launchDrainer = NO;
+     dispatch_queue_t cbQ = nil;
+     @synchronized(self) {
++        if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+         [_completedHandlers addObject:copied];
+         if (_compHandlersSealed && !_compDrainerActive) {
+             _compDrainerActive = YES;
+@@ -9653,6 +9649,7 @@
+     pending->_mode = mode;
+     pending->_param = param;
+     @synchronized(self) {
++        if (!_presentedDrawables) _presentedDrawables = [[NSMutableArray alloc] init];
+         [_presentedDrawables addObject:pending];
+         [_retainedObjects addObject:drawable];
+     }
+@@ -9692,6 +9689,7 @@
+         op->_event = ev;
+         op->_value = value;
+         @synchronized(self) {
++            if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
+             [_pendingEventSignals addObject:op];
+             [_retainedObjects addObject:ev];
+         }
+@@ -9711,6 +9709,7 @@
+     op->_event = ev;
+     op->_value = value;
+     @synchronized(self) {
++        if (!_pendingEventSignals) _pendingEventSignals = [[NSMutableArray alloc] init];
+         [_pendingEventSignals addObject:op];
+         [_retainedObjects addObject:ev];
+     }
+@@ -9737,14 +9736,10 @@
+     seg->_kind = kNMV2SegGpuBatch;
+     @synchronized(self) {
+         seg->_batch = _batch;
+-        if (_pendingEventSignals.count > 0) {
+-            seg->_signals = [_pendingEventSignals mutableCopy];
+-            [_pendingEventSignals removeAllObjects];
+-        }
+-        if (_curBatchShadowSyncs.count > 0) {
+-            seg->_shadowSyncs = _curBatchShadowSyncs;
+-            _curBatchShadowSyncs = [[NSMutableArray alloc] init];
+-        }
++        seg->_signals = _pendingEventSignals;
++        _pendingEventSignals = nil;
++        seg->_shadowSyncs = _curBatchShadowSyncs;
++        _curBatchShadowSyncs = nil;
+         if (!_curBatchDirectAccesses.empty()) {
+             seg->_directAccesses.swap(_curBatchDirectAccesses);
+             _curBatchDirectAccesses.clear();
+@@ -9753,6 +9748,7 @@
+             seg->_deferredUboCopies = _curBatchDeferredUboCopies;
+             _curBatchDeferredUboCopies = nil;
+         }
++        if (!_segments) _segments = [[NSMutableArray alloc] init];
+         [_segments addObject:seg];
+         _batch = fresh;
+         // A later GPU batch segment writing new slices into the same arena chunk must
+@@ -9888,6 +9884,7 @@
+                     found = [[NMV2ShadowSyncEntry alloc] init];
+                     found->_root = a.shadowRoot;
+                     found->_accessFlags = newFlag;
++                    if (!_curBatchShadowSyncs) _curBatchShadowSyncs = [[NSMutableArray alloc] init];
+                     [_curBatchShadowSyncs addObject:found];
+                 } else {
+                     found->_accessFlags |= newFlag;
+@@ -10263,6 +10260,7 @@
+         }
+     }
+     @synchronized(self) {
++        if (!_segments) _segments = [[NSMutableArray alloc] init];
+         [_segments addObject:seg];
+         for (NMV2IoSurfaceShadowRoot *sr in readShadowRoots) {
+             if (sr) [_retainedObjects addObject:sr];
+@@ -10347,6 +10345,7 @@
+         wseg->_waitEvent = ev;
+         wseg->_waitValue = value;
+         @synchronized(self) {
++            if (!_segments) _segments = [[NSMutableArray alloc] init];
+             [_segments addObject:wseg];
+             [_retainedObjects addObject:ev];
+             _hasEventWaits = YES;
+@@ -10378,6 +10377,7 @@
+         NMV2PendingEventOp *op = [[NMV2PendingEventOp alloc] init];
+         op->_event = ev;
+         op->_value = value;
++        if (!_pendingEventWaits) _pendingEventWaits = [[NSMutableArray alloc] init];
+         [_pendingEventWaits addObject:op];
+         [_retainedObjects addObject:ev];
+         _hasEventWaits = YES;
+@@ -10453,11 +10453,11 @@
+             _status = MTLCommandBufferStatusCompleted;
+             shouldPresent = YES;
+         }
+-        presents = [_presentedDrawables copy];
+-        [_presentedDrawables removeAllObjects];
+-        signals = [_pendingEventSignals copy];
+-        [_pendingEventSignals removeAllObjects];
+-        [_pendingEventWaits removeAllObjects];
++        presents = _presentedDrawables;
++        _presentedDrawables = nil;
++        signals = _pendingEventSignals;
++        _pendingEventSignals = nil;
++        _pendingEventWaits = nil;
+     }
+     if (shouldPresent && signals.count > 0) {
+         for (NMV2PendingEventOp *sig in signals) {
