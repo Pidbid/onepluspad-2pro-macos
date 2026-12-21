@@ -14,6 +14,8 @@ struct Client {
     waits: Vec<u64>,
     blocked_until: Option<u64>,
     early_timeouts: usize,
+    reject_view_unmap: bool,
+    view_unmaps: usize,
 }
 
 impl Client {
@@ -60,6 +62,10 @@ impl XnuAdrenoTransport for Client {
         self.wire.map_cpu_view(token)
     }
     fn unmap_cpu_view(&mut self, token: u32, ptr: *mut u8) -> Result<(), XnuAdrenoError> {
+        self.view_unmaps += 1;
+        if self.reject_view_unmap {
+            return Err(XnuAdrenoError::IoKitError { method: method::BO_CPU_UNMAP, status: -1 });
+        }
         self.wire.unmap_cpu_view(token, ptr)
     }
 }
@@ -186,6 +192,45 @@ fn failed_submit_wait_or_context_loss_only_unwinds_the_new_job() {
         gpu.transport_mut().wire.fail_method = None;
         gpu.retire(first).unwrap();
     }
+}
+
+#[test]
+fn destroy_resumes_at_the_failed_step_and_reclaims_the_address_only_after_free() {
+    let mut gpu = XnuAdrenoBackend::new(Client::new(), 1).unwrap();
+    let req = ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16, size_bytes: 4096, align_bytes: 4096,
+        layout: ImageLayout::Linear as u16, pixel_format: 0, width: 4096, height: 1, stride_bytes: 4096,
+        visibility: ResourceRegistry::default_visibility_for(CoherencyMode::NonCoherent, false),
+        external_handle: None,
+    };
+    let token = gpu.allocate_or_import(&req).unwrap().token;
+    let calls = gpu.transport().calls.clone();
+    calls.lock().unwrap().clear();
+    gpu.transport_mut().reject_view_unmap = true;
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { status: -1, .. })));
+    assert!(gpu.bo_cpu_ptr(token).is_some());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().reject_view_unmap = false;
+    gpu.transport_mut().wire.fail_method = Some(method::BO_CPU_UNMAP);
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { method: method::BO_CPU_UNMAP, .. })));
+    assert!(gpu.bo_cpu_ptr(token).is_none());
+    assert_eq!(gpu.transport().wire.live_cpu_token_count(), 1);
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().wire.fail_method = Some(method::BO_FREE);
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { method: method::BO_FREE, .. })));
+    assert_eq!(gpu.transport().wire.live_cpu_token_count(), 0);
+    assert_eq!(gpu.transport().wire.live_bo_count(), 1);
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().wire.fail_method = None;
+    gpu.free_bo(token).unwrap();
+    assert_eq!(gpu.transport().view_unmaps, 2);
+    assert_eq!(*calls.lock().unwrap(), [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]);
+    assert_eq!(gpu.transport().wire.live_bo_count(), 0);
+    assert_eq!(gpu.free_iova_bytes(), 8192);
 }
 
 #[test]
