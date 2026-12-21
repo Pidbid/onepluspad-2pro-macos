@@ -38,13 +38,33 @@ static int indexedFrame(id<MTLDevice> device)
         return 1;
     }
     const MTLScissorRect clips[] = {{2,3,11,7}, {7,1,9,5}};
-    for (unsigned frame = 0; frame < 2; ++frame) {
+    for (unsigned frame = 0; frame < 3; ++frame) {
+        const unsigned image = frame % 2;
         std::memset(out.contents, guard, bytes);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, frame, 1 - frame, 1);
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, image, 1 - image, 1);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLDepthStencilState> less = nil, lessEqual = nil;
+        if (frame == 2) {
+            desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+            td.pixelFormat = MTLPixelFormatDepth32Float;
+            pass.depthAttachment.texture = [device newTextureWithDescriptor:td];
+            pass.depthAttachment.loadAction = MTLLoadActionClear;
+            pass.depthAttachment.clearDepth = 0;
+            pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+            auto depth = [MTLDepthStencilDescriptor new];
+            depth.depthCompareFunction = MTLCompareFunctionLess;
+            less = [device newDepthStencilStateWithDescriptor:depth];
+            depth.depthCompareFunction = MTLCompareFunctionLessEqual;
+            lessEqual = [device newDepthStencilStateWithDescriptor:depth];
+            if (!pipeline || !pass.depthAttachment.texture || !less || !lessEqual) {
+                NSLog(@"indexed frame: depth-only setup failed: %@", error);
+                return 1;
+            }
+        }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:pass];
         if (!render) {
@@ -52,7 +72,14 @@ static int indexedFrame(id<MTLDevice> device)
             return 1;
         }
         [render setRenderPipelineState:pipeline];
-        [render setScissorRect:clips[frame]];
+        if (less) {
+            // Vertex Z equals the clear: reject the full draw, then pass only inside the clip.
+            [render setDepthStencilState:less];
+            [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                             indexBuffer:index indexBufferOffset:indexOffset];
+            [render setDepthStencilState:lessEqual];
+        }
+        [render setScissorRect:clips[image]];
         [render drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
                          indexBuffer:index indexBufferOffset:indexOffset];
         [render endEncoding];
@@ -73,7 +100,7 @@ static int indexedFrame(id<MTLDevice> device)
             return 1;
         }
         const auto *data = static_cast<const unsigned char *>(out.contents);
-        size_t bad = mismatch(data, frame);
+        size_t bad = mismatch(data, image);
         if (bad != bytes) {
             std::fprintf(stderr, "indexed frame %u: byte %zu got %02x %02x %02x %02x\n", frame, bad,
                          data[bad], data[bad+1], data[bad+2], data[bad+3]);
