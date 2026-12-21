@@ -1,0 +1,98 @@
+SPDX-License-Identifier: MIT
+Share constant reflection on the library prototype and parse it only on demand.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4067,6 +4067,9 @@
+     NSDictionary<NSString *, MTLFunctionConstant *> *_functionConstantsDictionary;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+     BOOL _hasFunctionConstantMetadata;
++    // Library prototypes own reflection, not compilation or specialization state.
++    // Hold only the prototype so a function remains usable after its library dies.
++    NMV2Function *_constantMetadataOwner;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+@@ -4144,6 +4147,7 @@
+ @property(copy, nullable) NSString *label;
+ - (const void *)bitCodeHash;
+ - (void)_ensureFunctionConstantMetadata;
++- (NSDictionary<NSString *, MTLFunctionConstant *> *)_constantMetadataWithIndices:(NSSet<NSNumber *> * __autoreleasing *)indices;
+ @end
+ 
+ @interface NMV2FunctionHandle : NMV2Object <MTLFunctionHandle> {
+@@ -7440,9 +7444,8 @@
+     CC_SHA256_Init(&fcSha);
+ 
+     if (effectiveCV && fn) {
+-        [fn _ensureFunctionConstantMetadata];
+-        NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = fn->_functionConstantsDictionary;
+-        NSSet<NSNumber *> *declIndices = fn->_declaredFunctionConstantIndices;
++        NSSet<NSNumber *> *declIndices = nil;
++        NSDictionary<NSString *, MTLFunctionConstant *> *fcDict = [fn _constantMetadataWithIndices:&declIndices];
+         std::map<uint32_t, NmAirFuncConstValue> fcByIndex;
+ 
+         SEL sIdx = NSSelectorFromString(@"index");
+@@ -8114,28 +8117,16 @@
+         _hasFunctionConstantMetadata = YES;
+     }
+ }
+-- (void)_copyFunctionConstantMetadataFrom:(NMV2Function *)proto {
+-    if (!proto) return;
+-    [proto _ensureFunctionConstantMetadata];
+-    NSDictionary<NSString *, MTLFunctionConstant *> *dict = nil;
+-    NSSet<NSNumber *> *indices = nil;
+-    BOOL hasMeta = NO;
+-    @synchronized(proto) {
+-        dict = proto->_functionConstantsDictionary;
+-        indices = proto->_declaredFunctionConstantIndices;
+-        hasMeta = proto->_hasFunctionConstantMetadata;
+-    }
+-    @synchronized(self) {
+-        _functionConstantsDictionary = dict;
+-        _declaredFunctionConstantIndices = indices;
+-        _hasFunctionConstantMetadata = hasMeta;
++- (NSDictionary<NSString *, MTLFunctionConstant *> *)_constantMetadataWithIndices:(NSSet<NSNumber *> * __autoreleasing *)indices {
++    NMV2Function *owner = _constantMetadataOwner ?: self;
++    [owner _ensureFunctionConstantMetadata];
++    @synchronized(owner) {
++        if (indices) *indices = owner->_declaredFunctionConstantIndices;
++        return owner->_functionConstantsDictionary ?: @{};
+     }
+ }
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
+-    [self _ensureFunctionConstantMetadata];
+-    @synchronized(self) {
+-        return _functionConstantsDictionary ?: @{};
+-    }
++    return [self _constantMetadataWithIndices:nullptr];
+ }
+ - (NSData *)bitcodeData { return _metallibData; }
+ - (NSUInteger)renderTargetArrayIndexType { return 0; }
+@@ -8216,7 +8207,7 @@
+     fn->_isStitched = proto->_isStitched;
+     fn->_stitchData = proto->_stitchData;
+     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+-    [fn _copyFunctionConstantMetadataFrom:proto];
++    fn->_constantMetadataOwner = proto;
+     return fn;
+ #else
+     return proto;
+@@ -8249,7 +8240,7 @@
+     fn->_stitchData = proto->_stitchData;
+     fn->_constantValuesSnapshot = constantValues ? [constantValues copy] : nil;
+     memcpy(fn->_bitCodeHash, proto->_bitCodeHash, 32);
+-    [fn _copyFunctionConstantMetadataFrom:proto];
++    fn->_constantMetadataOwner = proto;
+ 
+     // Stage B Run #8 (#385.1): Visible, intersection, and stitched functions are NOT standalone
+     // GPU entry points — validate & snapshot their function constants + fcHash for later inlining
+@@ -18055,7 +18046,7 @@
+     fn->_isStitched = src->_isStitched;
+     fn->_stitchData = src->_stitchData;
+     fn->_constantValuesSnapshot = src->_constantValuesSnapshot;
+-    [fn _copyFunctionConstantMetadataFrom:src];
++    fn->_constantMetadataOwner = src->_constantMetadataOwner;
+     memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
+     memcpy(fn->_fcHash, src->_fcHash, 32);
+     return fn;
