@@ -1422,6 +1422,22 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "metal-indexed-frame-readback"
+paths = ["tests/metal/indexed_frame.h", "tests/metal/test_indexed_frame"]
+run = '''
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/metal/test_indexed_frame.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-indexed-frame-build"
+paths = ["tests/metal/indexed_frame.h", "tests/metal/test_indexed_frame.mm"]
+needs = ["METAL_SDK"]
+run = '''
+xcrun clang++ -isysroot "$METAL_SDK" -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal/test_indexed_frame.mm -o "$OUT/frame"
+'''
+
+[[test]]
 name = "metal-render-state-cache"
 paths = [
   "userland/metal/NativeMetal/RenderStateCache.h",
