@@ -221,20 +221,46 @@ NmEmitStatus surface(Resources resources, const DrawState &s, const Attachment &
     return NM_EMIT_OK;
 }
 
-NmEmitStatus viewport(Builder &ib, const NmViewportScissorPayload &p) {
-    if (p.viewport_index >= 16 || !std::isfinite(p.znear) || !std::isfinite(p.zfar) ||
+NmEmitStatus viewport(DrawState &s, Builder &ib, const NmViewportScissorPayload &p) {
+    if (p.viewport_index >= s.viewports.size() || !std::isfinite(p.znear) || !std::isfinite(p.zfar) ||
         !(p.width > 0 && p.width <= 32768 && p.height > 0 && p.height <= 32768) ||
         !(std::abs(p.origin_x) <= 32768 && std::abs(p.origin_y) <= 32768) ||
         p.znear < 0 || p.znear > 1 || p.zfar < 0 || p.zfar > 1 || p.flags ||
+        !p.scissor_w || !p.scissor_h ||
         uint64_t(p.scissor_x) + p.scissor_w > 16384 || uint64_t(p.scissor_y) + p.scissor_h > 16384 ||
         p.guardband_horz > 511 || p.guardband_vert > 511) return invalid;
-    EMIT(ib.emit_viewport_scissor(p.viewport_index, p.origin_x, p.origin_y, p.width, p.height,
-        p.znear, p.zfar, p.scissor_x, p.scissor_y, p.scissor_w, p.scissor_h));
-    const auto minCoord = [](float x) { return static_cast<uint32_t>(std::clamp(x, 0.f, 16383.f)); };
-    const auto maxCoord = [](float x) { return static_cast<uint32_t>(std::clamp(std::ceil(x), 1.f, 16384.f)) - 1; };
+
+    // PSOs select a viewport but don't write these registers. A zeroed
+    // transform can't match a valid width, including at the start of a pass.
     const int idx = static_cast<int>(p.viewport_index);
-    REG(GRAS_SC_VIEWPORT_SCISSOR_TL(A8XX, idx, .x = minCoord(p.origin_x), .y = minCoord(p.origin_y)));
-    REG(GRAS_SC_VIEWPORT_SCISSOR_BR(A8XX, idx, .x = maxCoord(p.origin_x + p.width), .y = maxCoord(p.origin_y + p.height)));
+    auto &last = s.viewports[idx];
+    const std::array transform{fui(p.origin_x), fui(p.origin_y), fui(p.width), fui(p.height), fui(p.znear), fui(p.zfar)};
+    const auto tl = GRAS_SC_SCREEN_SCISSOR_TL(A8XX, idx, .x = p.scissor_x, .y = p.scissor_y);
+    const auto br = GRAS_SC_SCREEN_SCISSOR_BR(A8XX, idx, .x = p.scissor_x + p.scissor_w - 1, .y = p.scissor_y + p.scissor_h - 1);
+    const std::array scissor{low(tl.value), low(br.value)};
+    if (last.transform == transform) {
+        if (last.scissor == scissor) return NM_EMIT_OK;
+        // Turnip tu6_emit_scissor: TL and inclusive BR are adjacent on A8XX.
+        EMIT(ib.emit_pkt4(tl.reg, scissor.data(), scissor.size()));
+    } else {
+        EMIT(ib.emit_viewport_scissor(p.viewport_index, p.origin_x, p.origin_y, p.width, p.height,
+            p.znear, p.zfar, p.scissor_x, p.scissor_y, p.scissor_w, p.scissor_h));
+        const auto minCoord = [](float x) { return static_cast<uint32_t>(std::clamp(x, 0.f, 16383.f)); };
+        const auto maxCoord = [](float x) { return static_cast<uint32_t>(std::clamp(std::ceil(x), 1.f, 16384.f)) - 1; };
+        REG(GRAS_SC_VIEWPORT_SCISSOR_TL(A8XX, idx, .x = minCoord(p.origin_x), .y = minCoord(p.origin_y)));
+        REG(GRAS_SC_VIEWPORT_SCISSOR_BR(A8XX, idx, .x = maxCoord(p.origin_x + p.width), .y = maxCoord(p.origin_y + p.height)));
+        last.transform = transform;
+    }
+    last.scissor = scissor;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus guardband(DrawState &s, Builder &ib, uint32_t h, uint32_t v) {
+    const auto reg = GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = h, .vert = v);
+    if (s.guardband != reg.value) {
+        REG(reg);
+        s.guardband = low(reg.value);
+    }
     return NM_EMIT_OK;
 }
 
@@ -433,10 +459,9 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     REG(GRAS_SU_STENCIL_CNTL(A8XX, .stencil_enable = false));
     const uint32_t black[4]{};
     EMIT(ib.emit_pkt4(REG_A6XX_RB_BLEND_CONSTANT_RED_FP32, black, 4));
-    EMIT(viewport(ib, {.width = float(s.width), .height = float(s.height), .zfar = 1,
-                       .scissor_w = s.width, .scissor_h = s.height}));
-    REG(GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = 446u, .vert = 446u));
-    return NM_EMIT_OK;
+    EMIT(viewport(s, ib, {.width = float(s.width), .height = float(s.height), .zfar = 1,
+                          .scissor_w = s.width, .scissor_h = s.height}));
+    return guardband(s, ib, 446, 446);
 }
 
 NmEmitStatus raster(Builder &ib, const DrawState &s) {
@@ -978,16 +1003,16 @@ NmEmitStatus draw(DrawState &s, nm::pm4_a830::A830IbBuilder &ib, const NmCommand
         return pipeline(s, ib, payload, size, table);
     case NM_CMD_SET_VIEWPORT_SCISSOR: {
         constexpr uint32_t bytes = sizeof(NmViewportScissorPayload);
-        if (!size || size % bytes || size / bytes > 16) return invalid;
+        if (!size || size % bytes || size / bytes > s.viewports.size()) return invalid;
         uint32_t h = 511, v = 511;
         for (uint32_t off = 0; off < size; off += bytes) {
             const auto p = read<NmViewportScissorPayload>(payload + off);
             if (p.viewport_count != size / bytes) return invalid;
-            EMIT(viewport(ib, p));
+            EMIT(viewport(s, ib, p));
             h = std::min(h, p.guardband_horz);
             v = std::min(v, p.guardband_vert);
         }
-        return ib.emit_reg32(GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = h, .vert = v));
+        return guardband(s, ib, h, v);
     }
     case NM_CMD_SET_VERTEX_BUFFERS:
         if (size != sizeof(NmVertexInputPayload)) return invalid;

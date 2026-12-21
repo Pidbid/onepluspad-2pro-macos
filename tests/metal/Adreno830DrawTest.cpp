@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <vector>
 using namespace adreno830;
@@ -16,9 +17,10 @@ struct Stream {
     std::vector<unsigned> events;
     unsigned drains = 0;
     bool clearPending = false;
-    explicit Stream(const A830IbBuilder &ib) {
+    unsigned packets = 0;
+    explicit Stream(const A830IbBuilder &ib, size_t first = 0) {
         const auto &words = ib.words();
-        for (size_t k = 0; k < words.size();) {
+        for (size_t k = first; k < words.size(); ++packets) {
             const auto h = words[k++];
             assert(pkt_is_type4(h) || pkt_is_type7(h));
             const unsigned n = pkt_is_type4(h) ? type4_pkt_size(h) : type7_pkt_size(h);
@@ -100,6 +102,105 @@ struct Scene {
     void end() { assert(run(2) == NM_EMIT_OK && !state.passId); }
 };
 
+static void viewportUpdates() {
+    Scene s;
+    s.start();
+    using View = NmViewportScissorPayload;
+    auto set = [&](const auto &payload) {
+        const auto first = s.ib.word_count();
+        assert(s.run(NM_CMD_SET_VIEWPORT_SCISSOR, &payload, sizeof payload) == NM_EMIT_OK);
+        return Stream(s.ib, first);
+    };
+    View v{.width = 128, .height = 128, .zfar = 1, .scissor_w = 128, .scissor_h = 128,
+           .viewport_count = 1, .guardband_horz = 446, .guardband_vert = 446};
+    // The Metal encoder immediately sends the pass defaults again.
+    assert(!set(v).packets);
+    s.bind();
+    s.triangle();
+    v.origin_x = 2.5f;
+    v.width = 100;
+    v.guardband_horz = 400;
+    const auto first = s.ib.word_count();
+    const auto full = set(v);
+    const auto fullWords = s.ib.word_count() - first;
+    const auto guard = GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = 400u, .vert = 446u);
+    assert(full.regs.at(guard.reg) == guard.value);
+    assert(full.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0)) == fui(52.5f));
+    assert(full.regs.at(REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0) + 1) == (127u << 16 | 102u));
+    s.triangle();
+    s.p.color_write_mask = 3;
+    s.bind();
+    assert(s.run(NM_CMD_SET_DEPTH_BIAS, nullptr, 0, {0, 0, NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE}) == NM_EMIT_OK);
+    v.scissor_x = 7;
+    v.scissor_y = 11;
+    v.scissor_w = 23;
+    v.scissor_h = 31;
+    const auto before = s.ib.word_count();
+    const auto delta = set(v);
+    const auto deltaWords = s.ib.word_count() - before;
+    assert(deltaWords == 3 && deltaWords < fullWords && delta.packets == 1 && delta.packets < full.packets);
+    assert(delta.regs.size() == 2 && delta.regs.at(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) == (11u << 16 | 7u));
+    assert(delta.regs.at(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0) + 1) == (41u << 16 | 29u));
+    s.triangle();
+    assert(!set(v).packets);
+    const Stream draws(s.ib);
+    assert(draws.draws.size() == 3 && draws.regs.at(guard.reg) == guard.value);
+    assert(draws.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0)) == fui(52.5f));
+    assert(draws.regs.at(REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0) + 1) == (127u << 16 | 102u));
+    printf("A830 viewport + guardband: %u dwords/%u packets; scissor only: %u dwords/%u packet\n",
+           fullWords, full.packets, deltaWords, delta.packets);
+
+    auto reject = [&](auto field, auto value) {
+        auto bad = v;
+        bad.*field = value;
+        const auto pos = s.ib.word_count();
+        assert(s.run(NM_CMD_SET_VIEWPORT_SCISSOR, &bad, sizeof bad) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        assert(s.ib.word_count() == pos);
+    };
+    for (auto field : {&View::scissor_w, &View::scissor_h}) reject(field, 0u);
+    reject(&View::scissor_x, UINT32_MAX);
+    reject(&View::scissor_y, 16354u);
+    reject(&View::guardband_vert, 512u);
+    reject(&View::viewport_index, 16u);
+    reject(&View::viewport_count, 2u);
+    reject(&View::flags, 1u);
+    reject(&View::height, 0.f);
+    reject(&View::width, 32769.f);
+    reject(&View::origin_y, std::numeric_limits<float>::infinity());
+    reject(&View::znear, std::numeric_limits<float>::quiet_NaN());
+    reject(&View::zfar, 1.25f);
+
+    v.znear = 0.75f;
+    v.zfar = 0.25f;
+    const auto depth = set(v);
+    assert(depth.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 4) == fui(0.75f));
+    assert(depth.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 5) == fui(-0.5f));
+    assert(depth.regs.at(REG_A8XX_GRAS_CL_VIEWPORT_ZCLAMP(0)) == fui(0.25f));
+    assert(depth.regs.at(RB_VIEWPORT_ZCLAMP_MAX_REG(A8XX, 0).reg) == fui(0.75f));
+
+    // Slots are indexed by the payload, not by array position. The guardband
+    // is a single register reduced over this command, not over cached slots.
+    View pair[] = {v, v};
+    pair[0].viewport_count = pair[1].viewport_count = 2;
+    pair[0].viewport_index = 15;
+    pair[0].guardband_horz = 511;
+    pair[0].guardband_vert = 300;
+    const auto both = set(pair);
+    assert(both.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(15) + 5) == fui(-0.5f));
+    assert(both.regs.at(guard.reg) == GRAS_CL_GUARDBAND_CLIP_ADJ(A8XX, .horz = 400u, .vert = 300u).value);
+    pair[0].scissor_w = 16384 - pair[0].scissor_x;
+    const auto edge = set(pair);
+    assert(edge.packets == 1 && edge.regs.at(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(15) + 1) == (41u << 16 | 16383u));
+    const auto single = set(v);
+    assert(single.regs.size() == 1 && single.regs.at(guard.reg) == guard.value);
+    s.end();
+    s.start();
+    const auto again = set(pair);
+    assert(again.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 5) == fui(-0.5f));
+    assert(again.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(15) + 5) == fui(-0.5f));
+    s.end();
+}
+
 static void recycledTables() {
     constexpr size_t small = NM_A830_BINDLESS_TABLE_BYTES;
     constexpr size_t large = NM_A830_BINDLESS_ARGBUF_TABLE_BYTES;
@@ -127,6 +228,7 @@ static void recycledTables() {
 
 int main() {
     recycledTables();
+    viewportUpdates();
     Scene t;
     t.start();
     t.bind();

@@ -3,6 +3,8 @@
 
 #include "pm4_a830/pm4_a830.hpp"
 
+#include <array>
+
 extern "C" bool nm_a830_single_tile(uint32_t width, uint32_t height, uint16_t format, uint16_t layout);
 
 namespace adreno830 {
@@ -20,6 +22,12 @@ struct DrawState {
     uint32_t restartIndex = 0, firstVertex = 0, firstInstance = 0;
     uint32_t driverOffset = 0, driverWords = 0;
     uint32_t vsConstants = 0, fsConstants = 0;
+    struct Viewport {
+        std::array<uint32_t, 6> transform;
+        std::array<uint32_t, 2> scissor;
+    };
+    std::array<Viewport, 16> viewports{};
+    uint32_t guardband = 0;
     NmRenderPassAttachmentDesc tile{};
 };
 
