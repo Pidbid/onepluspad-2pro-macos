@@ -1,0 +1,118 @@
+SPDX-License-Identifier: MIT
+Reuse immutable texture tables for recurring stage bindings within one render pass.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4724,6 +4724,17 @@
+ 
+ static constexpr uint32_t kNMV2RecentViewCount = 4;
+ 
++// A pass retains every bound texture, PSO and arena chunk until retirement.
++// Key only immutable, independently bound texture tables; slot masks preserve
++// holes and PSO + stage identify any compiler-provided inline samplers.
++struct NMV2TextureTable {
++    NMV2RenderPipelineState *pipeline;
++    NMV2TransientBO *pool;
++    NMV2Texture *views[kNMV2RecentViewCount];
++    uint64_t offset, lo, hi;
++    uint32_t stage;
++};
++
+ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+ @public
+     NMV2CommandBuffer *_cmdBuf;
+@@ -4778,6 +4789,8 @@
+     NMV2Texture *_recentViews[kNMV2RecentViewCount];
+     uint32_t _viewDescriptors[kNMV2RecentViewCount][NM_A830_BINDLESS_DESC_BYTES / sizeof(uint32_t)];
+     uint32_t _nextView;
++    NMV2TextureTable _tables[kNMV2RecentViewCount];
++    uint32_t _nextTable;
+ }
+ @property(copy, nullable) NSString *label;
+ - (void)_flushViewportsAndScissors;
+@@ -15240,8 +15253,30 @@
+             const size_t poolBytes = usesArgbuf
+                 ? (size_t)NM_A830_BINDLESS_ARGBUF_TABLE_BYTES
+                 : (size_t)NM_A830_BINDLESS_TABLE_BYTES;
+-            uint64_t descPoolOff = 0ULL;
+-            NMV2TransientBO *descPool = [_cmdBuf _allocDescArenaSliceBytes:poolBytes outOffset:&descPoolOff];
++            NMV2TextureTable *hit = nullptr;
++            const uint64_t lo = slots.textures[0], hi = slots.textures[1];
++            NMV2Texture *__unsafe_unretained views[kNMV2RecentViewCount];
++            uint32_t count = 0;
++            if (!fallbackTexs && !slots.buffers && !slots.samplers && !fbFetchMask && !usesArgbuf &&
++                (lo || hi) && __builtin_popcountll(lo) + __builtin_popcountll(hi) <= kNMV2RecentViewCount) {
++                for (uint32_t word = 0; word < 2; ++word) {
++                    for (uint64_t bits = slots.textures[word]; bits; bits &= bits - 1)
++                        views[count++] = texs[64 * word + __builtin_ctzll(bits)];
++                }
++                for (auto &table : _tables) {
++                    if (table.lo != lo || table.hi != hi || table.stage != bindlessSlot ||
++                        table.pipeline != _pipeline) continue;
++                    uint32_t i = 0;
++                    while (i < count && views[i] == table.views[i]) ++i;
++                    if (i == count) {
++                        hit = &table;
++                        break;
++                    }
++                }
++            }
++            uint64_t descPoolOff = hit ? hit->offset : 0ULL;
++            NMV2TransientBO *descPool = hit ? hit->pool :
++                [_cmdBuf _allocDescArenaSliceBytes:poolBytes outOffset:&descPoolOff];
+             if (!descPool || !descPool->_res.cpu_ptr) {
+                 [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                 return NO;
+@@ -15251,7 +15286,7 @@
+             };
+ 
+             // A texture view fixes both plane addresses, layout, swizzle and LOD.
+-            // Reuse only its packed words, never the table, access flags or refs.
++            // Even on table hits, record every access and issue fresh leases.
+             auto packView = [&](NMV2Texture *tex, uint32_t slot) -> BOOL {
+                 for (uint32_t i = 0; i < kNMV2RecentViewCount; ++i) {
+                     if (_recentViews[i] == tex) {
+@@ -15388,7 +15423,7 @@
+                 bits &= bits - 1u;
+                 NMV2Texture *tex = (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
+                 if (tex) {
+-                    if (!packView(tex, NM_A830_SLOT_TEXTURE_BASE + t)) {
++                    if (!hit && !packView(tex, NM_A830_SLOT_TEXTURE_BASE + t)) {
+                         nm_v2_diag_logf("graphics set %u texture slot %u descriptor pack failed fmt=%u %lux%lu stride=%lu layer=%u",
+                                         bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
+                                         (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+@@ -15421,7 +15456,7 @@
+                            NM_A830_BINDLESS_DESC_BYTES);
+                 }
+             }
+-            for (uint32_t i = 0; i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
++            for (uint32_t i = 0; !hit && i < inlineSampCount && i < kNMV2MaxInlineSamplers; ++i) {
+                 const NMV2InlineSamplerSlot &is = inlineSamps[i];
+                 if (is.slot >= NM_A830_SLOT_INLINE_SAMP_BASE &&
+                     is.slot < NM_A830_SLOT_INLINE_SAMP_BASE + NM_A830_SLOT_INLINE_SAMP_MAX) {
+@@ -15456,6 +15491,17 @@
+                 [self _recordError:brc message:@"nm_v2_batch_set_graphics_bindless_at failed"];
+                 return NO;
+             }
++            if (count && !hit) {
++                auto &table = _tables[_nextTable++ % kNMV2RecentViewCount];
++                table.lo = lo;
++                table.hi = hi;
++                table.stage = bindlessSlot;
++                table.pipeline = _pipeline;
++                table.pool = descPool;
++                table.offset = descPoolOff;
++                for (uint32_t i = 0; i < kNMV2RecentViewCount; ++i)
++                    table.views[i] = i < count ? views[i] : nil;
++            }
+             return YES;
+         };
+ 
+@@ -15907,6 +15953,7 @@
+     _ended = YES;
+     _lastIndexBuffer = nil;
+     for (auto &view : _recentViews) view = nil;
++    for (auto &table : _tables) table = {};
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         _vertexTransientBuffers[i] = nil;
+         _fragmentTransientBuffers[i] = nil;
