@@ -1,0 +1,99 @@
+SPDX-License-Identifier: MIT
+Keep large pipeline bindings off the command vector. Skip the cloning
+fusion pass when there is no possible boundary, without changing the wire ABI.
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -100,6 +100,17 @@
+     }
+ }
+ 
++// Keep the full pipeline reflection out of every draw, barrier and binding.
++#[derive(Debug, Clone)]
++struct RenderBinding {
++    pso: RenderPipelineState,
++    mrt_ext: Option<RenderPipelineMrtExt>,
++    linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
++    ext2: Option<NmRenderPipelineExt2Payload>,
++    ext2_bos: Vec<NmResourceToken>,
++    fill_mode: u32,
++}
++
+ #[derive(Debug, Clone)]
+ enum PlannedOp {
+     BeginPass {
+@@ -111,14 +122,7 @@
+     EndPass {
+         pass_id: u32,
+     },
+-    BindRenderPipeline {
+-        pso: RenderPipelineState,
+-        mrt_ext: Option<RenderPipelineMrtExt>,
+-        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+-        ext2: Option<NmRenderPipelineExt2Payload>,
+-        ext2_bos: Vec<NmResourceToken>,
+-        fill_mode: u32,
+-    },
++    BindRenderPipeline(Box<RenderBinding>),
+     SetViewportScissor {
+         viewport: ViewportRect,
+         scissor: ScissorRect,
+@@ -491,14 +495,14 @@
+                 self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
+             }
+         }
+-        self.ops.push(PlannedOp::BindRenderPipeline {
++        self.ops.push(PlannedOp::BindRenderPipeline(Box::new(RenderBinding {
+             pso,
+             mrt_ext,
+             linkage_ext,
+             ext2,
+             ext2_bos,
+             fill_mode,
+-        });
++        })));
+         Ok(())
+     }
+ 
+@@ -2244,14 +2248,8 @@
+                     cur_pass_id = 0;
+                     cur_pass_unsplittable = false;
+                 }
+-                PlannedOp::BindRenderPipeline {
+-                    pso,
+-                    mrt_ext,
+-                    linkage_ext,
+-                    ext2,
+-                    ext2_bos,
+-                    fill_mode,
+-                } => {
++                PlannedOp::BindRenderPipeline(binding) => {
++                    let RenderBinding { pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode } = *binding;
+                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, &mut res_index_by_id)?;
+                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, &mut res_index_by_id)?;
+                     let vs_desc = resources[vs_idx as usize];
+@@ -4905,7 +4903,8 @@
+     let mut seen_first_draw = false;
+     let mut account_op = |op: &PlannedOp, in_first_span: bool| {
+         match op {
+-            PlannedOp::BindRenderPipeline { pso, ext2_bos, .. } => {
++            PlannedOp::BindRenderPipeline(binding) => {
++                let RenderBinding { pso, ext2_bos, .. } = binding.as_ref();
+                 body_words = body_words.saturating_add(380);
+                 bos.insert(pso.vs_shader.id);
+                 bos.insert(pso.fs_shader.id);
+@@ -5057,6 +5056,14 @@
+     const MAX_FUSED_PASS_OPS: usize = 192;
+     const MAX_FUSED_PASS_DRAWS: usize = 48;
+ 
++    // A fusion seam must be two adjacent pass boundaries. Otherwise keep
++    // ownership of the original ops, including their variable-length payloads.
++    if !ops.windows(2).any(|pair| matches!(pair, [
++        PlannedOp::EndPass { .. }, PlannedOp::BeginPass { desc: Some(_), .. }
++    ])) {
++        return 0;
++    }
++
+     let orig = core::mem::take(ops);
+     let mut out: Vec<PlannedOp> = Vec::with_capacity(orig.len());
+     let mut fused_count = 0u64;

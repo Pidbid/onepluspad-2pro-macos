@@ -133,8 +133,8 @@ NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
     Batch pipeline;
     st = ib.emit_ib1_preamble();
     if (st != NM_EMIT_OK) return st;
+    NmCommandRecord cmd{};
     for (uint32_t i = 0; i < h.command_count; ++i) {
-        NmCommandRecord cmd;
         std::memcpy(&cmd, bytes + h.commands_offset + i * sizeof(cmd), sizeof(cmd));
         const uint8_t *payload = cmd.payload_bytes ? bytes + h.payload_offset + cmd.payload_offset : nullptr;
         st = pipeline.emit(ib, cmd, payload, resources.data(), h.resource_count);
@@ -145,8 +145,11 @@ NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
         }
     }
     if (pipeline.graphics.passId) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    st = ib.emit_barrier(true, true, true);
-    if (st != NM_EMIT_OK) return st;
+    // END_PASS already finishes both GMEM and sysmem with this full barrier.
+    if (cmd.opcode != NM_CMD_END_PASS) {
+        st = ib.emit_barrier(true, true, true);
+        if (st != NM_EMIT_OK) return st;
+    }
     st = segments.checkpoint(ib.word_count());
     if (st != NM_EMIT_OK) return st;
     const auto start = segments.start;

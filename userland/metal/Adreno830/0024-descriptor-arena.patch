@@ -1,0 +1,28 @@
+SPDX-License-Identifier: MIT
+Use a small first descriptor chunk for short command buffers. Keep the existing
+pool, slice alignment, dirty tracking, and fence-based release for both sizes.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1175,6 +1175,9 @@
+ static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DataArenaChunkBytes = 256ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DescArenaChunkBytes = 1024ULL * 1024ULL;
++// Eight ordinary tables or one expanded argument-buffer table.
++static constexpr uint64_t kNMV2FirstDescChunkBytes = 8ULL * NM_A830_BINDLESS_TABLE_BYTES;
++static_assert(kNMV2FirstDescChunkBytes >= NM_A830_BINDLESS_ARGBUF_TABLE_BYTES);
+ static constexpr NSUInteger kNMV2IoSurfaceIdleMaxCount = 48u;
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxBytes = 256ULL * 1024ULL * 1024ULL;
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+@@ -10056,8 +10059,10 @@
+     @synchronized(self) {
+         if (!_descArenaChunk || !_descArenaChunk->_res.cpu_ptr ||
+             _descArenaOffset + (uint64_t)sliceBytes > _descArenaChunk->_res.size_bytes) {
++            const uint64_t chunkBytes = !_descArenaChunk && sliceBytes <= kNMV2FirstDescChunkBytes
++                ? kNMV2FirstDescChunkBytes : kNMV2DescArenaChunkBytes;
+             NMV2TransientBO *fresh = nm_v2_alloc_raw_transient_chunk(
+-                _device, NM_RES_DESCRIPTOR_POOL, kNMV2DescArenaChunkBytes);
++                _device, NM_RES_DESCRIPTOR_POOL, chunkBytes);
+             if (!fresh || !fresh->_res.cpu_ptr) return nil;
+             _descArenaChunk = fresh;
+             _descArenaOffset = 0ULL;

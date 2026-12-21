@@ -51,7 +51,7 @@ struct Format {
 };
 
 // Mesa 85fda3b fd6_format_table.c and tu_clear_blit.cc:format_to_ifmt.
-Format format(uint16_t id) {
+constexpr Format format(uint16_t id) {
     switch (id) {
     case NM_FMT_A8_UNORM: return {FMT6_A8_UNORM, 1, R2D_UNORM8};
     case NM_FMT_R8_UNORM: return {FMT6_8_UNORM, 1, R2D_UNORM8};
@@ -236,6 +236,28 @@ NmEmitStatus buffers(IB &ib, const NmCommandRecord &cmd, const Resource *res, ui
         const auto &src = res[a[3]];
         if (src.token.kind != NM_RES_BUFFER || !contains(src, a[0], bytes, readAccess)) return bounds;
         if (overlaps(a[0], bytes, va, bytes)) return invalid;
+        // Turnip copy_buffer: use 16-byte integer texels for bulk transfers.
+        // Restrict the fast path to whole cache lines (no CCU partial writes).
+        // Amortize the A2D setup over at least a page; leave small copies on CP.
+        if (bytes >= 4096 && !((a[0] | va | bytes) & 63)) {
+            constexpr auto f = format(NM_FMT_RGBA32_UINT);
+            uint64_t from = a[0];
+            BLIT_TRY(begin2D(ib));
+            while (bytes) {
+                const auto width = uint32_t(std::min<uint64_t>(maxDim, bytes / f.cpp));
+                const auto pitch = width * f.cpp;
+                const auto rows = uint32_t(std::min<uint64_t>(maxDim, bytes / pitch));
+                const Surface read{from, width, rows, pitch};
+                const Surface write{va, width, rows, pitch};
+                const Rect rect{0, 0, width, rows};
+                BLIT_TRY(raster(ib, f, write, rect, &read, rect, nullptr));
+                const uint64_t used = uint64_t(pitch) * rows;
+                from += used;
+                va += used;
+                bytes -= used;
+            }
+            return NM_EMIT_OK;
+        }
         if ((a[0] | va | bytes) & 3) {
             // Metal's copyFromBuffer accepts byte ranges. CP_MEMCPY has no
             // byte mask: use Turnip's R8 single-row path without rounding up.

@@ -1,0 +1,113 @@
+SPDX-License-Identifier: MIT
+Keep a compact library index. Materialize a shared function prototype only
+on lookup and retain the existing prototype for stitched graphs.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4162,11 +4162,24 @@
+ @property(copy, nullable) NSString *label;
+ @end
+ 
++// Library enumeration needs only a name, stage and digest. Most entries
++// never need sampler tables, reflection storage or parsed constants.
++@interface NMV2LibraryEntry : NSObject {
++@public
++    NSString *_name;
++    MTLFunctionType _stage;
++    uint8_t _hash[32];
++    NMV2Function *_prototype;
++}
++@end
++@implementation NMV2LibraryEntry
++@end
++
+ @interface NMV2Library : NMV2Object <MTLLibrary> {
+ @public
+     __weak id<MTLDevice> _device;
+     NSData *_metallibData;
+-    NSMutableDictionary<NSString *, NMV2Function *> *_functions;
++    NSMutableDictionary<NSString *, NMV2LibraryEntry *> *_functions;
+     BOOL _shaderValidationEnabled;
+     NSString *_overrideTriple;
+ }
+@@ -8165,13 +8178,31 @@
+ - (NSString *)overrideTriple { return _overrideTriple; }
+ - (void)setOverrideTriple:(NSString *)triple { _overrideTriple = [triple copy]; }
+ - (id)libraryIdentifier { return nil; }
++- (NMV2Function *)_prototypeForName:(NSString *)name {
++    NMV2LibraryEntry *entry = _functions[name];
++    if (!entry) return nil;
++    // Publish once per symbol. Constant metadata is still shared by the
++    // prototype, while each specialization gets its own compilation state.
++    @synchronized(entry) {
++        if (!entry->_prototype) {
++            NMV2Function *fn = [[NMV2Function alloc] init];
++            fn->_device = _device;
++            fn->_name = entry->_name;
++            fn->_functionType = entry->_stage;
++            fn->_metallibData = _metallibData;
++            memcpy(fn->_bitCodeHash, entry->_hash, sizeof(entry->_hash));
++            entry->_prototype = fn;
++        }
++        return entry->_prototype;
++    }
++}
+ - (id<MTLFunction>)newExternFunctionWithName:(NSString *)name {
+     return [self newFunctionWithName:name];
+ }
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+-    NMV2Function *proto = _functions[functionName];
++    NMV2Function *proto = [self _prototypeForName:functionName];
+     if (!proto) return nil;
+     if (proto->_ir3Bytecode.length > 0) return proto;
+ #if NM_V2_HAS_AIR_COMPILER
+@@ -8196,7 +8227,7 @@
+         if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"functionName is nil");
+         return nil;
+     }
+-    NMV2Function *proto = _functions[functionName];
++    NMV2Function *proto = [self _prototypeForName:functionName];
+     if (!proto) {
+         if (error) {
+             *error = nm_make_library_error(
+@@ -17554,18 +17585,16 @@
+     for (uint32_t i = 0; i < count; ++i) {
+         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+         if (!fnName || fnName.length == 0) continue;
+-        NMV2Function *fn = [[NMV2Function alloc] init];
+-        fn->_device = (id<MTLDevice>)self;
+-        fn->_name = fnName;
+-        fn->_metallibData = lib->_metallibData;
++        NMV2LibraryEntry *entry = [[NMV2LibraryEntry alloc] init];
++        entry->_name = fnName;
+         switch (funcs[i].stage) {
+-            case NM_AIR_STAGE_VERTEX:   fn->_functionType = MTLFunctionTypeVertex; break;
+-            case NM_AIR_STAGE_FRAGMENT: fn->_functionType = MTLFunctionTypeFragment; break;
+-            case NM_AIR_STAGE_COMPUTE:  fn->_functionType = MTLFunctionTypeKernel; break;
+-            default:                    fn->_functionType = MTLFunctionTypeVisible; break;
+-        }
+-        memcpy(fn->_bitCodeHash, funcs[i].sha256, 32);
+-        lib->_functions[fnName] = fn;
++            case NM_AIR_STAGE_VERTEX:   entry->_stage = MTLFunctionTypeVertex; break;
++            case NM_AIR_STAGE_FRAGMENT: entry->_stage = MTLFunctionTypeFragment; break;
++            case NM_AIR_STAGE_COMPUTE:  entry->_stage = MTLFunctionTypeKernel; break;
++            default:                    entry->_stage = MTLFunctionTypeVisible; break;
++        }
++        memcpy(entry->_hash, funcs[i].sha256, sizeof(entry->_hash));
++        lib->_functions[fnName] = entry;
+     }
+     nm_air_metallib_free_functions(funcs);
+     if (lib->_functions.count == 0) {
+@@ -17905,7 +17934,9 @@
+         fn->_isStitched = YES;
+         fn->_stitchData = gd;
+         memcpy(fn->_bitCodeHash, hash32, 32);
+-        lib->_functions[fn->_name] = fn;
++        NMV2LibraryEntry *entry = [[NMV2LibraryEntry alloc] init];
++        entry->_prototype = fn;
++        lib->_functions[fn->_name] = entry;
+     }
+     return lib;
+ #else

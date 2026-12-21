@@ -1,0 +1,61 @@
+SPDX-License-Identifier: MIT
+Keep descriptor initialization state with each retired arena BO. Mark a slot
+before handing it to a packer, including on partial writes and failures.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33,6 +33,7 @@
+ 
+ #include "NativeMetalV2FFI.h"
+ #include "Adreno830Stitch.h"
++#include "Adreno830DescriptorPages.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a830/include/pm4_a830/descriptors_a830.h"
+@@ -629,6 +630,7 @@
+     BOOL _isStandaloneWritable;
+     uint64_t _poolEpoch;
+     size_t _highWaterBytes;
++    adreno830::DescriptorPages _descriptorPages;
+ }
+ @end
+ 
+@@ -10113,6 +10115,7 @@
+             NMV2TransientBO *fresh = nm_v2_alloc_raw_transient_chunk(
+                 _device, NM_RES_DESCRIPTOR_POOL, chunkBytes);
+             if (!fresh || !fresh->_res.cpu_ptr) return nil;
++            fresh->_descriptorPages.prepare((size_t)fresh->_res.size_bytes);
+             _descArenaChunk = fresh;
+             _descArenaOffset = 0ULL;
+             _descArenaMarkedForBatch = NO;
+@@ -10129,7 +10132,7 @@
+             _descArenaMarkedForBatch = YES;
+         }
+     }
+-    memset((uint8_t *)chunk->_res.cpu_ptr + off, 0, poolBytes);
++    chunk->_descriptorPages.clear((uint8_t *)chunk->_res.cpu_ptr, off, sliceBytes);
+     if (outOffset) *outOffset = off;
+     return chunk;
+ }
+@@ -14068,9 +14071,8 @@
+         }
+         return;
+     }
+-    uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+     auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+-        return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A830_BINDLESS_DESC_BYTES);
++        return descPool->_descriptorPages.writeSlot((uint8_t *)descPool->_res.cpu_ptr, descPoolOff, slot);
+     };
+ 
+     uint64_t ids[kNMV2MaxComputeBufferSlots];
+@@ -15199,9 +15201,8 @@
+                 [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                 return NO;
+             }
+-            uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+-                return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A830_BINDLESS_DESC_BYTES);
++                return descPool->_descriptorPages.writeSlot((uint8_t *)descPool->_res.cpu_ptr, descPoolOff, slot);
+             };
+ 
+             NMV2BindlessRefs pushRef;

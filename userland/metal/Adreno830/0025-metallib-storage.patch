@@ -1,0 +1,47 @@
+SPDX-License-Identifier: MIT
+Follow NativeBridgeMetalFrontend: map safe files and retain immutable dispatch
+data instead of copying complete metallibs into the compositor heap.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17587,13 +17587,15 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"dispatch_data_t is nil");
+         return nil;
+     }
+-    NSMutableData *buf = [[NSMutableData alloc] initWithCapacity:dispatch_data_get_size(data)];
+-    dispatch_data_apply(data, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
+-        (void)region; (void)offset;
+-        if (buffer && size > 0) [buf appendBytes:buffer length:size];
+-        return true;
+-    });
+-    return [self _newLibraryFromMetallibNSData:buf error:error];
++    // Dispatch coalesces fragmented input once. Keep the mapping alive for
++    // deferred AIR compilation, even when a function outlives its library.
++    const void *bytes = nullptr;
++    size_t length = 0;
++    dispatch_data_t mapped = dispatch_data_create_map(data, &bytes, &length);
++    NSData *storage = [[NSData alloc] initWithBytesNoCopy:const_cast<void *>(bytes)
++                                                   length:length
++                                              deallocator:^(void *, NSUInteger) { (void)mapped; }];
++    return [self _newLibraryFromMetallibNSData:storage error:error];
+ }
+ 
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+@@ -17601,7 +17603,7 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:error];
++    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data) return nil;
+     return [self _newLibraryFromMetallibNSData:data error:error];
+ }
+@@ -17611,7 +17613,7 @@
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfFile:filepath options:0 error:error];
++    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+     if (!data) return nil;
+     return [self _newLibraryFromMetallibNSData:data error:error];
+ }

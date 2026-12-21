@@ -240,7 +240,7 @@ NmEmitStatus viewport(Builder &ib, const NmViewportScissorPayload &p) {
 
 bool stencil(uint32_t format) { return format == NM_FMT_STENCIL8 || format == NM_FMT_DEPTH32_FLOAT_STENCIL8; }
 
-NmEmitStatus depthTarget(Builder &ib, DrawState &s, const Attachment &a, Resources table) {
+NmEmitStatus depthTarget(Builder &ib, DrawState &s, const Attachment &a, Resources table, bool &cleared) {
     Surface z{}, st{};
     if (s.depthFormat) {
         if (s.depthFormat != NM_FMT_DEPTH16_UNORM && s.depthFormat != NM_FMT_DEPTH32_FLOAT && !stencil(s.depthFormat)) return unsupported;
@@ -257,6 +257,7 @@ NmEmitStatus depthTarget(Builder &ib, DrawState &s, const Attachment &a, Resourc
             const bool d16 = s.depthFormat == NM_FMT_DEPTH16_UNORM;
             const uint32_t value[4] = {fui(std::clamp(fp(a.clear_value[0]), 0.f, 1.f)), 0, 0, 0};
             EMIT(clear(ib, s, z, {d16 ? FMT6_16_UNORM : FMT6_32_FLOAT, d16 ? 2u : 4u, R2D_FLOAT32}, value));
+            cleared = true;
         }
     }
     const auto fmt = !s.depthFormat ? DEPTH6_NONE : s.depthFormat == NM_FMT_DEPTH16_UNORM ? DEPTH6_16 : DEPTH6_32;
@@ -327,6 +328,7 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
     }
     EMIT(ib.emit_barrier(true, true, true));
     EMIT(ib.emit_ccu_and_vpc_config(gmem));
+    bool cleared = false;
     uint32_t srgb = 0, active = 0;
     for (unsigned i = 0; i < 8; ++i) {
         const auto &a = p.colors[i];
@@ -340,7 +342,10 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
         if (!f.bytes || a.flags) return unsupported;
         Surface rt{};
         EMIT(surface(table, s, a, rt, gmem));
-        if (!gmem && a.load_action == NM_LOAD_ACTION_CLEAR) EMIT(clear(ib, s, rt, f, a.clear_value));
+        if (!gmem && a.load_action == NM_LOAD_ACTION_CLEAR) {
+            EMIT(clear(ib, s, rt, f, a.clear_value));
+            cleared = true;
+        }
         s.formats[i] = a.pixel_format;
         active |= 1u << i;
         if (f.srgb) srgb |= 1u << i;
@@ -356,7 +361,7 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
             .color_uint = f.type == OUTPUT_IFMT_2D_UINT));
     }
     if (!active && !s.depthFormat) return invalid;
-    EMIT(depthTarget(ib, s, p.depth_stencil, table));
+    EMIT(depthTarget(ib, s, p.depth_stencil, table, cleared));
     if (stencil(s.depthFormat)) {
         const auto &a = p.depth_stencil;
         const bool separate = (a.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0;
@@ -368,10 +373,15 @@ NmEmitStatus begin(DrawState &s, Builder &ib, const NmRenderPassBeginPayload &p,
             Surface st{.va = a.va + a.array_pitch_bytes - l.layer_size, .pitch = l.pixel_pitch, .tile = TILE6_3};
             const uint32_t value[4] = {p.stencil_clear_value & 255, 0, 0, 0};
             EMIT(clear(ib, s, st, {FMT6_8_UINT, 1, R2D_INT8, WZYX, OUTPUT_IFMT_2D_UINT}, value));
+            cleared = true;
         }
     }
-    EMIT(event(ib, CCU_RESOLVE_CLEAN));
-    EMIT(ib.emit_barrier(true, true, true));
+    // Without a 2D clear only register writes followed the entry barrier.
+    // Keep the resolve transition for GMEM and drain every actual clear.
+    if (gmem || cleared) {
+        EMIT(event(ib, CCU_RESOLVE_CLEAN));
+        EMIT(ib.emit_barrier(true, true, true));
+    }
     EMIT(ib.emit_set_marker(gmem ? RM6_BIN_RENDER_START : RM6_DIRECT_RENDER, gmem));
     const uint32_t zero = 0, one = 1;
     EMIT(ib.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1));
@@ -454,7 +464,10 @@ NmEmitStatus blend(Builder &ib, const DrawState &s, const NmRenderPipelineMrtExt
                                             BLEND_MIN_DST_SRC, BLEND_MAX_DST_SRC};
     if (m.mrt_count != s.colors || m.flags || (dual && (s.colors != 1 || m.mrts[1].ps_output_regid >= unused))) return unsupported;
     uint32_t blendMask = 0, outMask = 0;
-    for (unsigned i = 0; i < 8; ++i) {
+    // The first bind resets all unused slots. Attachments are fixed until
+    // END_PASS, but slot 1 can switch between dual-source and disabled.
+    const unsigned slots = s.pipeline ? std::max(2u, s.colors) : 8u;
+    for (unsigned i = 0; i < slots; ++i) {
         const auto &r = m.mrts[i];
         if (i < s.colors && r.pixel_format != s.formats[i]) return invalid;
         const bool active = s.formats[i] != 0;
@@ -845,7 +858,7 @@ NmEmitStatus shaderData(const DrawState &s, Builder &ib, const NmCommandRecord &
     return ib.emit_pkt7(a[0] ? CP_LOAD_STATE6_FRAG : CP_LOAD_STATE6_GEOM, words, 5);
 }
 
-NmEmitStatus geometry(Builder &ib, const DrawState &s, const NmCommandRecord &c,
+NmEmitStatus geometry(Builder &ib, DrawState &s, const NmCommandRecord &c,
                       const uint8_t *data, Resources table, Resources refs) {
     constexpr pc_di_primtype prims[] = {DI_PT_POINTLIST, DI_PT_LINELIST, DI_PT_LINESTRIP, DI_PT_TRILIST, DI_PT_TRISTRIP};
     const auto *a = c.inline_args;
@@ -869,15 +882,29 @@ NmEmitStatus geometry(Builder &ib, const DrawState &s, const NmCommandRecord &c,
     if (restart) {
         const uint32_t mask = wide ? UINT32_MAX : UINT16_MAX;
         const uint32_t index = flags & 2 ? read<uint32_t>(data + 4) & mask : mask;
-        REG(PC_RESTART_INDEX(A8XX, .pc_restart_index = index));
+        if (!s.restartEnabled || s.restartIndex != index) {
+            REG(PC_RESTART_INDEX(A8XX, .pc_restart_index = index));
+            s.restartIndex = index;
+        }
     }
-    REG(PC_CNTL(A8XX, .primitive_restart = restart));
-    REG(VPC_PC_CNTL(A8XX, .primitive_restart = restart));
+    if (!s.restartKnown || s.restartEnabled != restart) {
+        REG(PC_CNTL(A8XX, .primitive_restart = restart));
+        REG(VPC_PC_CNTL(A8XX, .primitive_restart = restart));
+        s.restartKnown = true;
+        s.restartEnabled = restart;
+    }
     if (!indirect) {
         const uint32_t first = low(indexed ? a[3] : a[1]);
         const uint32_t base = high(indexed ? a[3] : a[2]);
-        REG(A6XX_VFD_INDEX_OFFSET(.dword = first));
-        REG(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base));
+        if (!s.offsetsKnown || s.firstVertex != first) {
+            REG(A6XX_VFD_INDEX_OFFSET(.dword = first));
+            s.firstVertex = first;
+        }
+        if (!s.offsetsKnown || s.firstInstance != base) {
+            REG(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base));
+            s.firstInstance = base;
+        }
+        s.offsetsKnown = true;
         if (s.driverWords) {
             const uint32_t params[] = {0, first, base, 0};
             EMIT(constants(ib, SB6_VS_SHADER, s.driverOffset, reinterpret_cast<const uint8_t *>(params), sizeof params));
@@ -895,6 +922,8 @@ NmEmitStatus geometry(Builder &ib, const DrawState &s, const NmCommandRecord &c,
     // A new indirect packet starts draw ID at zero. Do not split if the shader
     // consumes draw parameters, or use the reserved 'no params' offset for them.
     if (s.driverWords && (!s.driverOffset || draws > maxFetch / stride)) return unsupported;
+    // CP_DRAW_INDIRECT_MULTI sources both VFD offsets from GPU memory.
+    s.offsetsKnown = false;
     EMIT(ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0));
     if (!indexed) return ib.emit_draw_indirect(prim, args, draws, low(stride), s.driverOffset);
     const uint32_t init = A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(prim) |

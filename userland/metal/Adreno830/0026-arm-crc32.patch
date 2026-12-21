@@ -1,0 +1,51 @@
+SPDX-License-Identifier: MIT
+Use ARM CRC32 for the batch writer and reader. Keep incremental CRCs, the
+portable byte tail and all validation identical to the frozen schema.
+
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -6,6 +6,9 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>
++#if defined(__AARCH64EL__) && defined(__ARM_FEATURE_CRC32)
++#include <arm_acle.h>
++#endif
+ 
+ #include "fence_contract.h"
+ #include "resource_contract.h"
+@@ -738,6 +741,16 @@
+         UINT32_C(0xB40BBE37), UINT32_C(0xC30C8EA1), UINT32_C(0x5A05DF1B), UINT32_C(0x2D02EF8D)
+     };
+     uint32_t c = ~crc;
++#if defined(__AARCH64EL__) && defined(__ARM_FEATURE_CRC32)
++    /* IEEE CRC32, not CRC32C. Batch payloads need not be naturally aligned. */
++    while (len >= sizeof(uint64_t)) {
++        uint64_t word;
++        memcpy(&word, data, sizeof(word));
++        c = __crc32d(c, word);
++        data += sizeof(word);
++        len -= sizeof(word);
++    }
++#endif
+     for (size_t i = 0; i < len; ++i) {
+         c = kNmCrc32Table[(c ^ (uint32_t)data[i]) & UINT32_C(0xFF)] ^ (c >> 8);
+     }
+--- a/schema/rust/src/lib.rs
++++ b/schema/rust/src/lib.rs
+@@ -41,6 +41,15 @@
+ #[must_use]
+ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+     let mut c = !crc;
++    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
++    let data = {
++        let (words, tail) = data.as_chunks::<8>();
++        for &word in words {
++            // SAFETY: the target guarantees IEEE CRC32 instructions.
++            c = unsafe { core::arch::aarch64::__crc32d(c, u64::from_le_bytes(word)) };
++        }
++        tail
++    };
+     for &byte in data {
+         c = CRC32_TABLE[((c ^ u32::from(byte)) & 0xFF) as usize] ^ (c >> 8);
+     }
