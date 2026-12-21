@@ -1158,6 +1158,22 @@ python3 -I userland/bench/snapdragon-hackintosh/tools/frame-pacing/report.py "$O
 '''
 
 [[test]]
+name = "bench-shadow-sample"
+paths = ["userland/bench/ShadowSample.h", "userland/bench/tests/test_shadow.c"]
+run = '''
+cc -std=c11 -Wall -Wextra -Werror userland/bench/tests/test_shadow.c -o "$OUT/sample"
+"$OUT/sample"
+'''
+
+[[test]]
+name = "bench-shadow-build"
+paths = ["userland/bench/ShadowSample.h", "userland/bench/shadow.m"]
+needs = ["METAL_SDK"]
+run = '''
+xcrun clang -isysroot "$METAL_SDK" -O2 -Wall -Wextra -Werror -fobjc-arc -framework Cocoa -framework QuartzCore -framework IOSurface -framework IOKit userland/bench/shadow.m -o "$OUT/shadow"
+'''
+
+[[test]]
 name = "bench-frame-trace"
 paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''
