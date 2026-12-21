@@ -2793,6 +2793,10 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
 - (NSUInteger)staticThreadgroupMemoryLength {return nmb_compute_pipeline_static_memory_length(_handle);}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions {
+ const uint64_t axes[3]={dimensions.width,dimensions.height,dimensions.depth};
+ return nmb_compute_pipeline_imageblock_memory_length(_handle,axes);
+}
 - (MTLSize)requiredThreadsPerThreadgroup {
  uint64_t axes[3]={};nmb_compute_pipeline_required_threads(_handle,axes);
  return MTLSizeMake(axes[0],axes[1],axes[2]);
@@ -2924,6 +2928,13 @@ static void icbRefused(const char *what) {
 - (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o stride:UINT64_MAX index:i stage:0 what:"setKernelBuffer"];}
 - (void)setKernelBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i {
  [self buffer:b offset:o stride:s index:i stage:0 what:"setKernelBuffer:offset:attributeStride:atIndex:"];
+}
+- (void)setStageInRegion:(MTLRegion)r {
+ const uint64_t words[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+ if(!nmb_icb_compute_set_stage_in_region(self.buffer.handle,self.index,words))icbRefused("setStageInRegion");
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+ if(!nmb_icb_compute_set_imageblock_size(self.buffer.handle,self.index,width,height))icbRefused("setImageblockWidth:height:");
 }
 - (void)dispatch:(MTLSize)grid group:(MTLSize)group threads:(bool)threads {
  const uint64_t g[3]={grid.width,grid.height,grid.depth},t[3]={group.width,group.height,group.depth};
@@ -4194,6 +4205,18 @@ static uint64_t encodeCommandOf(id object) {
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
  ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"]);
+}
+- (void)setStageInRegion:(MTLRegion)r {
+ const std::array<uint64_t,6> words={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+ ENCODE([self check:nmb_compute_set_stage_in_region(self.handle,words.data()) what:"setStageInRegion"]);
+}
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+ if(![(id)buffer isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign indirect buffer"];return;}
+ [self.commandBuffer own:buffer];
+ ENCODE([self check:nmb_compute_set_stage_in_region_indirect(self.handle,[(NBBuffer *)buffer handle],offset) what:"setStageInRegionWithIndirectBuffer"]);
+}
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height {
+ ENCODE([self check:nmb_compute_set_imageblock_size(self.handle,width,height) what:"setImageblockWidth:height:"]);
 }
 - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
@@ -6446,7 +6469,8 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
  // which this link does not take.
  const SEL requiredSel=@selector(requiredThreadsPerThreadgroup);
  if([d respondsToSelector:requiredSel]) {
-  const MTLSize required=((MTLSize (*)(id,SEL))objc_msgSend)(d,requiredSel);
+  // A typed IMP lets the compiler select the structure-return ABI for MTLSize on each architecture.
+  const MTLSize required=((MTLSize (*)(id,SEL))[d methodForSelector:requiredSel])(d,requiredSel);
   if(required.width>UINT32_MAX || required.height>UINT32_MAX || required.depth>UINT32_MAX) {
    if(error)*error=nbError(@"required compute threadgroup dimensions exceed the bridge's range");return false;
   }
@@ -6454,16 +6478,16 @@ static bool computeDescriptor(MTLComputePipelineDescriptor *d,NmbComputePipeline
   p->required_threads[1]=(uint32_t)required.height;
   p->required_threads[2]=(uint32_t)required.depth;
  }
- // Metal may materialize empty stage/linked descriptors on access. Preserve the
- // default meaning while refusing state this frontend cannot yet represent.
+ // Metal may materialize an empty stage descriptor on access; leave that equivalent to nil.
  MTLStageInputOutputDescriptor *stage=d.stageInputDescriptor;
- bool empty=!stage || (stage.indexType==MTLIndexTypeUInt16 && stage.indexBufferIndex==0);
+ p->index_type=stage.indexType;p->index_buffer=stage.indexBufferIndex;
+ p->stage_inputs=p->index_type!=MTLIndexTypeUInt16 || p->index_buffer!=0;
  for(NSUInteger index=0;stage && index<31;++index) {
   MTLAttributeDescriptor *a=stage.attributes[index];MTLBufferLayoutDescriptor *b=stage.layouts[index];
-  empty=empty && a.format==MTLAttributeFormatInvalid && !a.offset && !a.bufferIndex && !b.stride &&
-        b.stepFunction==MTLStepFunctionPerVertex && b.stepRate==1;
+  p->attributes[index]={a.format,a.offset,a.bufferIndex};
+  p->layouts[index]={b.stride,b.stepFunction,b.stepRate};
+  if(a.format!=MTLAttributeFormatInvalid || b.stride || b.stepFunction!=MTLStepFunctionPerVertex || b.stepRate!=1)p->stage_inputs=1;
  }
- if(!empty){if(error)*error=nbError(@"compute stage inputs are not implemented");return false;}
  MTLLinkedFunctions *linked=d.linkedFunctions;
  if(linked.binaryFunctions.count || linked.groups.count || (d.preloadedLibraries.count && !preloadedStore) || d.insertLibraries.count) {
   if(error)*error=nbError(@"compute binary/grouped linked functions and dynamic libraries are not implemented");return false;

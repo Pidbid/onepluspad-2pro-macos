@@ -2340,6 +2340,26 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_device_query_abi.py "$OUT" "$
 '''
 
 [[test]]
+name = "metal-compute-stage-probe-build"
+paths = ["tests/metal/compute_stage_probe.mm"]
+needs = ["METAL_SDK"]
+run = '''
+xcrun clang++ -isysroot "$METAL_SDK" -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal/compute_stage_probe.mm -o "$OUT/probe"
+'''
+
+[[test]]
+name = "metal-compute-stage-bridge"
+paths = [
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/test_compute_stage_bridge.py",
+  "tests/metal/test_compute_stage.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_compute_stage_bridge.py "$OUT"
+'''
+
+[[test]]
 name = "metal-pipeline-facts"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_pipeline_facts"]
 needs = ["METAL_SDK"]

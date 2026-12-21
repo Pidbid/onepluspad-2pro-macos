@@ -68,14 +68,6 @@ NBComputeEncoder barrierAfterQueueStages:beforeStages:
 NBEncoder barrierAfterQueueStages:beforeStages:
 NBRenderEncoder barrierAfterQueueStages:beforeStages:
 
-[gap: compute stage-in regions and imageblocks: the runtime has them (compute.rs set_stage_in_region, set_imageblock_size)]
-NBComputeEncoder setImageblockWidth:height:
-NBComputeEncoder setStageInRegion:
-NBComputeEncoder setStageInRegionWithIndirectBuffer:indirectBufferOffset:
-NBComputePipeline imageblockMemoryLengthForDimensions:
-NBIndirectComputeCommand setImageblockWidth:height:
-NBIndirectComputeCommand setStageInRegion:
-
 [gap: vertex amplification: the runtime has set_vertex_amplification_count (render.rs)]
 NBRenderEncoder setVertexAmplificationCount:viewMappings:
 

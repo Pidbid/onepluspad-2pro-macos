@@ -314,6 +314,7 @@ void nmb_compute_pipeline_release(NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_static_memory_length(const NmbComputePipeline *);
+uint64_t nmb_compute_pipeline_imageblock_memory_length(const NmbComputePipeline *, const uint64_t dimensions[3]);
 bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *, uint64_t out[3]);
 
 struct NmbColorAttachment {
@@ -358,6 +359,9 @@ struct NmbComputePipelineDescriptor {
     /* preloadedLibraries: the kernel's dynamic libraries, searched first, in order. */
     NmbDynamicLibrary *const *preloaded; uint64_t preloaded_count;
     uint32_t required_threads[3]; /* all zero leaves the threadgroup shape unset */
+    uint64_t stage_inputs, index_type, index_buffer;
+    struct NmbVertexAttribute attributes[31]; /* MTLAttributeFormat, not MTLVertexFormat */
+    struct NmbVertexLayout layouts[31]; /* MTLStepFunction; UINT64_MAX is MTLBufferLayoutStrideDynamic */
 };
 NmbComputePipeline *nmb_compute_pipeline_new_with_options(NmbDevice *, NmbFunction *, const struct NmbPipelineOptions *);
 NmbComputePipeline *nmb_compute_pipeline_new_with_descriptor(NmbDevice *, const struct NmbComputePipelineDescriptor *, const struct NmbPipelineOptions *);
@@ -475,6 +479,8 @@ bool nmb_icb_compute_set_pipeline(const NmbIndirectCommandBuffer *, uint64_t ind
 /* threads: concurrentDispatchThreads:, else concurrentDispatchThreadgroups:; both with threadsPerThreadgroup: */
 bool nmb_icb_compute_dispatch(const NmbIndirectCommandBuffer *, uint64_t index, const uint64_t grid[3], const uint64_t per_group[3], bool threads);
 bool nmb_icb_compute_set_threadgroup_memory(const NmbIndirectCommandBuffer *, uint64_t index, uint32_t length, uint32_t slot);
+bool nmb_icb_compute_set_stage_in_region(const NmbIndirectCommandBuffer *, uint64_t index, const uint64_t region[6]);
+bool nmb_icb_compute_set_imageblock_size(const NmbIndirectCommandBuffer *, uint64_t index, uint64_t width, uint64_t height);
 bool nmb_argument_encoder_set_icb(const NmbArgumentEncoder *, const NmbIndirectCommandBuffer *, uint32_t index);
 /* useResource:usage:(stages:) of an indirect command buffer (made resident for writing: the GPU may write its commands) */
 bool nmb_encoder_use_icb(NmbEncoder *, const NmbIndirectCommandBuffer *, uint64_t usage, uint64_t stages);
@@ -537,6 +543,9 @@ bool nmb_render_set_threadgroup_memory_length(NmbEncoder *, uint64_t length, uin
 
 bool nmb_compute_set_pipeline(NmbEncoder *, NmbComputePipeline *);
 bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t index);
+bool nmb_compute_set_stage_in_region(NmbEncoder *, const uint64_t region[6]);
+bool nmb_compute_set_stage_in_region_indirect(NmbEncoder *, NmbBuffer *, uint64_t offset);
+bool nmb_compute_set_imageblock_size(NmbEncoder *, uint64_t width, uint64_t height);
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
 bool nmb_compute_dispatch_indirect(NmbEncoder *, NmbBuffer *, uint64_t offset, const uint64_t per_group[3]);
 

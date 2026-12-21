@@ -17,6 +17,7 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
+    StageInputAttributeDescriptor, StageInputDescriptor, StageInputLayoutDescriptor,
     TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
@@ -2620,6 +2621,11 @@ pub struct NmbComputePipelineDescriptor {
     pub preloaded: *const *mut NmbDynamicLibrary,
     pub preloaded_count: u64,
     pub required_threads: [u32; 3],
+    pub stage_inputs: u64,
+    pub index_type: u64,
+    pub index_buffer: u64,
+    pub attributes: [NmbVertexAttribute; 31],
+    pub layouts: [NmbVertexLayout; 31],
 }
 
 /// A Metal dynamic library (`MTLDynamicLibrary`).
@@ -2712,6 +2718,28 @@ fn compute_descriptor(descriptor: *const NmbComputePipelineDescriptor) -> Result
     linked.private_functions = linked_list(d.private_linked, d.private_linked_count)?;
     let kernel = get(d.function)?.0.function_descriptor().with_linked(linked).with_libraries(preloaded_list(d.preloaded, d.preloaded_count)?);
     let mut out = ComputePipelineDescriptor::new(StageSource::Function(kernel));
+    if d.stage_inputs != 0 {
+        let mut inputs = StageInputDescriptor::new();
+        inputs.index_type = raw(d.index_type, "stage index type")?;
+        inputs.index_buffer_index = u32::try_from(d.index_buffer).map_err(e("stage index buffer"))?;
+        for (i, a) in d.attributes.iter().enumerate() {
+            if a.format != 0 {
+                inputs.attributes.insert(i as u32, StageInputAttributeDescriptor::new(raw(a.format, "stage attribute format")?,
+                    u32::try_from(a.offset).map_err(e("stage attribute offset"))?, u32::try_from(a.buffer).map_err(e("stage attribute buffer"))?));
+            }
+        }
+        // Keep even unreferenced non-default layouts for the runtime's layout agreement check.
+        for (i, l) in d.layouts.iter().enumerate() {
+            let stride = if l.stride == u64::MAX { None } else { Some(u32::try_from(l.stride).map_err(e("stage stride"))?) };
+            let mut layout = StageInputLayoutDescriptor::new(stride);
+            layout.step_function = raw(l.step_function, "stage step function")?;
+            layout.step_rate = u32::try_from(l.step_rate).map_err(e("stage step rate"))?;
+            if layout != StageInputLayoutDescriptor::new(Some(0)) {
+                inputs.layouts.insert(i as u32, layout);
+            }
+        }
+        out.stage_input = Some(inputs);
+    }
     out.max_total_threads_per_threadgroup = if d.max_threads == 0 { None } else { Some(u32::try_from(d.max_threads).map_err(e("compute max threads"))?) };
     if d.required_threads != [0; 3] {
         // The runtime validates the shape against its limits using a u64 volume.
@@ -2763,6 +2791,11 @@ pub extern "C" fn nmb_compute_pipeline_execution_width(pipeline: *const NmbCompu
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_pipeline_static_memory_length(pipeline: *const NmbComputePipeline) -> u64 {
     guard(0, || Ok(u64::from(get(pipeline)?.0.static_threadgroup_memory_length())))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_imageblock_memory_length(pipeline: *const NmbComputePipeline, dimensions: *const u64) -> u64 {
+    guard(0, || Ok(get(pipeline)?.0.imageblock_memory_length_for_dimensions(size(dimensions)?)))
 }
 
 #[unsafe(no_mangle)]
@@ -4317,6 +4350,22 @@ pub extern "C" fn nmb_icb_compute_set_threadgroup_memory(icb: *const NmbIndirect
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_icb_compute_set_stage_in_region(icb: *const NmbIndirectCommandBuffer, index: u64, words: *const u64) -> bool {
+    guard(false, || {
+        compute_command(icb, index)?.set_stage_in_region(region(words)?).map_err(e("indirect stage-in region"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_icb_compute_set_imageblock_size(icb: *const NmbIndirectCommandBuffer, index: u64, width: u64, height: u64) -> bool {
+    guard(false, || {
+        compute_command(icb, index)?.set_imageblock_size(width, height).map_err(e("indirect imageblock size"))?;
+        Ok(true)
+    })
+}
+
 /// `setIndirectCommandBuffer:atIndex:` of an argument encoder; a null buffer writes 0.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_argument_encoder_set_icb(encoder: *const NmbArgumentEncoder, icb: *const NmbIndirectCommandBuffer, index: u32) -> bool {
@@ -4686,6 +4735,30 @@ pub extern "C" fn nmb_compute_set_pipeline(encoder: *mut NmbEncoder, pipeline: *
 pub extern "C" fn nmb_compute_set_threadgroup_memory(encoder: *mut NmbEncoder, length: u32, index: u32) -> bool {
     guard(false, || {
         compute(encoder)?.set_threadgroup_memory_length(length, index).map_err(e("threadgroup memory"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_set_stage_in_region(encoder: *mut NmbEncoder, words: *const u64) -> bool {
+    guard(false, || {
+        compute(encoder)?.set_stage_in_region(region(words)?).map_err(e("stage-in region"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_set_stage_in_region_indirect(encoder: *mut NmbEncoder, buffer: *mut NmbBuffer, offset: u64) -> bool {
+    guard(false, || {
+        compute(encoder)?.set_stage_in_region_indirect(&*get(buffer)?.0.live()?, offset).map_err(e("indirect stage-in region"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_set_imageblock_size(encoder: *mut NmbEncoder, width: u64, height: u64) -> bool {
+    guard(false, || {
+        compute(encoder)?.set_imageblock_size(width, height).map_err(e("imageblock size"))?;
         Ok(true)
     })
 }

@@ -11,8 +11,8 @@ out, sdk = map(Path, sys.argv[1:])
 frontend = frontend_source()
 (out / 'pipeline_frontend.inc').write_text(
     between(frontend, '@interface NBComputePipeline : NBObject', '@interface NBSampler : NBObject') +
-    # Compile the descriptor's initial shape capture. Stage and linking policy are separate.
-    between(frontend, 'static bool computeDescriptor(', ' // Metal may materialize empty stage/linked descriptors') +
+    # Compile the shape and stage descriptor capture, before linking policy.
+    between(frontend, 'static bool computeDescriptor(', ' MTLLinkedFunctions *linked=d.linkedFunctions;') +
     ' (void)p; (void)linkedStore; (void)privateStore; (void)preloadedStore; return true;\n}\n'
 )
 exe = out / 'pipeline-facts'

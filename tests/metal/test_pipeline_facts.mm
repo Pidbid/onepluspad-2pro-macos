@@ -28,6 +28,9 @@ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t *) { ret
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *p) { return p->state.maxTotalThreadsPerThreadgroup; }
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *p) { return p->state.threadExecutionWidth; }
 uint64_t nmb_compute_pipeline_static_memory_length(const NmbComputePipeline *p) { return p->state.staticThreadgroupMemoryLength; }
+uint64_t nmb_compute_pipeline_imageblock_memory_length(const NmbComputePipeline *p, const uint64_t dims[3]) {
+    return [p->state imageblockMemoryLengthForDimensions:MTLSizeMake(dims[0], dims[1], dims[2])];
+}
 bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *p, uint64_t out[3]) {
     MTLSize s = p->state.requiredThreadsPerThreadgroup;
     out[0] = s.width;
@@ -124,6 +127,27 @@ int main() {
         d.requiredThreadsPerThreadgroup = MTLSizeMake(0, 0, 0);
         check(computeDescriptor(d, &forwarded, linked, privateLinked, &error) &&
               same(shape(forwarded, 0), MTLSizeMake(0, 0, 0)), "the all-zero shape must stay unset");
+        check(!forwarded.stage_inputs, "a default compute descriptor must not enable stage inputs");
+        MTLStageInputOutputDescriptor *stage = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+        stage.indexType = MTLIndexTypeUInt32;
+        stage.indexBufferIndex = 5;
+        stage.attributes[2].format = MTLAttributeFormatUInt;
+        stage.attributes[2].offset = 4;
+        stage.attributes[2].bufferIndex = 3;
+        stage.layouts[3].stride = MTLBufferLayoutStrideDynamic;
+        stage.layouts[3].stepFunction = MTLStepFunctionThreadPositionInGridXIndexed;
+        stage.layouts[3].stepRate = 1;
+        stage.layouts[4].stride = 16;
+        stage.layouts[4].stepFunction = MTLStepFunctionThreadPositionInGridY;
+        stage.layouts[4].stepRate = 2;
+        d.stageInputDescriptor = stage;
+        check(computeDescriptor(d, &forwarded, linked, privateLinked, &error) && forwarded.stage_inputs &&
+              forwarded.index_type == MTLIndexTypeUInt32 && forwarded.index_buffer == 5 &&
+              forwarded.attributes[2].format == MTLAttributeFormatUInt && forwarded.attributes[2].offset == 4 &&
+              forwarded.attributes[2].buffer == 3 && forwarded.layouts[3].stride == UINT64_MAX &&
+              forwarded.layouts[3].step_function == MTLStepFunctionThreadPositionInGridXIndexed &&
+              forwarded.layouts[4].stride == 16 && forwarded.layouts[4].step_function == MTLStepFunctionThreadPositionInGridY &&
+              forwarded.layouts[4].step_rate == 2, "stage attributes, indexing and unreferenced layouts must reach validation");
 
         NmbComputePipeline plain{[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"plain"] error:&error]};
         if (!plain.state) return 2;
