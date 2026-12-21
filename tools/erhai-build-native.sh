@@ -35,13 +35,14 @@ PY
 RUSTFLAGS='-D warnings -Zpointer-authentication=+calls,+return-addresses,+intrinsics,+indirect-gotos,+auth-traps' \
     cargo build --release --locked --target "$out/$triple.json" -Zjson-target-spec \
     -Zbuild-std=std,panic_unwind -p native-metal-v2-ffi
-flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include -I"$source_dir")
+flags=(-target arm64e-apple-macos26.0 -isysroot "$SDKROOT" -O2 -Werror -Ischema/include -Icpp/air-to-nir/include
+       -Icpp/pm4-a830/include -I"$source_dir")
 objc=objc/NativeAdrenoMetalV2
 if [[ ${1:-} == --probe-only ]]; then
     flags+=(-DNativeAdrenoMetalDevice=ErhaiProbeDevice)
 fi
 xcrun clang++ "${flags[@]}" -std=c++17 -fobjc-arc -fblocks -c "$objc/NativeAdrenoMetalV2.mm" -o "$out/frontend.o"
-flags+=(-std=c++20 -Wall -Wextra -Icpp/pm4-a830/include -Icpp/pm4-a740/include
+flags+=(-std=c++20 -Wall -Wextra -Icpp/pm4-a740/include
         -Icpp/pm4-a740/third_party/mesa-registers/generated -I"$root/drivers/soc/gpu/Sm8750Gpu/adreno830")
 objects=("$out/frontend.o")
 for unit in cpp/pm4-a830/src/{descriptors_a830,pm4_a830}.cpp "$source_dir"/Adreno830{Batch,Blit,Compute,Draw}.cpp; do

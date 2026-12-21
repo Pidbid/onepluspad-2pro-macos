@@ -16,6 +16,8 @@ struct DrawState {
     uint32_t attributes = 0, sideband = 0;
     uint32_t cull = 0;
     bool frontCW = false, offset = false, clamp = false, dynamicCull = false;
+    bool restartKnown = false, restartEnabled = false, offsetsKnown = false;
+    uint32_t restartIndex = 0, firstVertex = 0, firstInstance = 0;
     uint32_t driverOffset = 0, driverWords = 0;
     uint32_t vsConstants = 0, fsConstants = 0;
     NmRenderPassAttachmentDesc tile{};

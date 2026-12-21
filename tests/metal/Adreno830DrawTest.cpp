@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Adreno830Draw.h"
+#include "Adreno830DescriptorPages.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,8 @@ struct Stream {
     std::map<unsigned, unsigned> regs;
     std::vector<std::vector<uint32_t>> draws;
     std::vector<unsigned> events;
+    unsigned drains = 0;
+    bool clearPending = false;
     explicit Stream(const A830IbBuilder &ib) {
         const auto &words = ib.words();
         for (size_t k = 0; k < words.size();) {
@@ -26,12 +30,17 @@ struct Stream {
                 assert(!(n & 1));
                 for (unsigned i = 0; i < n; i += 2) regs[w[i]] = w[i + 1];
             } else if (cp_type7_opcode(h) == CP_DRAW_INDX_OFFSET || cp_type7_opcode(h) == CP_DRAW_INDIRECT_MULTI) {
+                assert(!clearPending);
                 draws.emplace_back(w, w + n);
                 events.push_back(CP_DRAW_INDX_OFFSET);
             } else if (cp_type7_opcode(h) == CP_EVENT_WRITE7 && (w[0] & 255) == CCU_RESOLVE) {
                 events.push_back(CCU_RESOLVE);
             } else if (cp_type7_opcode(h) == CP_BLIT) {
                 events.push_back(CP_BLIT);
+                clearPending = true;
+            } else if (cp_type7_opcode(h) == CP_WAIT_MEM_WRITES) {
+                clearPending = false;
+                ++drains;
             }
             k += n;
         }
@@ -91,7 +100,33 @@ struct Scene {
     void end() { assert(run(2) == NM_EMIT_OK && !state.passId); }
 };
 
+static void recycledTables() {
+    constexpr size_t small = NM_A830_BINDLESS_TABLE_BYTES;
+    constexpr size_t large = NM_A830_BINDLESS_ARGBUF_TABLE_BYTES;
+    std::vector<uint8_t> bo(large + small, 0xa5);
+    DescriptorPages pages;
+    pages.prepare(bo.size());
+    pages.clear(bo.data(), 0, large);
+    assert(std::all_of(bo.begin(), bo.begin() + large, [](auto v) { return !v; }));
+    for (unsigned slot : {0u, 63u, 64u, 199u, 255u, 256u, 1279u}) {
+        auto dst = pages.writeSlot(bo.data(), 0, slot);
+        assert(reinterpret_cast<uint8_t *>(dst) == bo.data() + slot * NM_A830_BINDLESS_DESC_BYTES);
+        std::memset(dst, 0xed, NM_A830_BINDLESS_DESC_BYTES);
+    }
+    pages.prepare(bo.size());
+    pages.clear(bo.data(), small, small);
+    assert(bo[small - 1] == 0xed && !bo[small] && bo[large - 1] == 0xed && bo[large] == 0xa5);
+    *pages.writeSlot(bo.data(), small, 192) = UINT32_MAX;
+    pages.clear(bo.data(), large, small);
+    *pages.writeSlot(bo.data(), large, 1) = 1;
+    pages.prepare(bo.size());
+    pages.clear(bo.data(), 0, large);
+    assert(std::all_of(bo.begin(), bo.begin() + large, [](auto v) { return !v; }));
+    assert(bo[large + NM_A830_BINDLESS_DESC_BYTES] == 1);
+}
+
 int main() {
+    recycledTables();
     Scene t;
     t.start();
     t.bind();
@@ -106,6 +141,63 @@ int main() {
     assert(stream.regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0) + 3) == fui(-64.f));
     assert(stream.regs.at(REG_A6XX_RB_PS_OUTPUT_MASK) == 15);
     printf("Gen8 BGRA8 triangle: %u dwords, %zu distinct registers\n", t.ib.word_count(), stream.regs.size());
+
+    // Only inspect commands emitted after each transition: an older register
+    // value in the full stream must not hide missing state restoration.
+    Scene offsets;
+    offsets.start();
+    offsets.bind();
+    auto indexed = [&](uint32_t vertex, uint32_t instance, const uint32_t *restart = nullptr) {
+        offsets.ib.clear();
+        assert(offsets.run(41, restart, restart ? 8 : 0, {offsets.res[3].gpu_addr.va, 3,
+            (1ull << 32) | 3, uint64_t(instance) << 32 | vertex, 6}, 3) == NM_EMIT_OK);
+        return Stream(offsets.ib);
+    };
+    auto initialDraw = indexed(7, 9);
+    assert(initialDraw.regs.at(REG_A8XX_PC_RESTART_INDEX) == 0xffff);
+    assert(initialDraw.regs.at(REG_A6XX_VFD_INDEX_OFFSET) == 7);
+    assert(initialDraw.regs.at(REG_A6XX_VFD_INSTANCE_START_OFFSET) == 9);
+    auto repeated = indexed(7, 9);
+    assert(repeated.draws == initialDraw.draws && !repeated.regs.count(REG_A8XX_PC_CNTL));
+    assert(!repeated.regs.count(REG_A6XX_VFD_INDEX_OFFSET));
+    const uint32_t custom[] = {2, 0xabcd1234};
+    auto changed = indexed(7, 11, custom);
+    assert(changed.regs.at(REG_A8XX_PC_RESTART_INDEX) == 0x1234);
+    assert(changed.regs.at(REG_A6XX_VFD_INSTANCE_START_OFFSET) == 11);
+    assert(offsets.run(52, nullptr, 0, {offsets.res[3].gpu_addr.va, (2ull << 32) | 3, 16}, 3) == NM_EMIT_OK);
+    auto restored = indexed(7, 11);
+    assert(restored.regs.at(REG_A8XX_PC_RESTART_INDEX) == 0xffff);
+    assert(restored.regs.at(REG_A8XX_PC_CNTL) == initialDraw.regs.at(REG_A8XX_PC_CNTL));
+    assert(restored.regs.at(REG_A6XX_VFD_INDEX_OFFSET) == 7);
+    assert(restored.regs.at(REG_A6XX_VFD_INSTANCE_START_OFFSET) == 11);
+    offsets.end();
+    offsets.start();
+    offsets.bind();
+    assert(indexed(7, 11).regs == restored.regs);
+    offsets.end();
+
+    // A second PSO may change the live mask. Inactive slots must still be
+    // disabled, and a subsequent pass must initialize them again.
+    Scene rebind;
+    rebind.start();
+    auto first = rebind.ib.word_count();
+    rebind.bind();
+    const auto initial = rebind.ib.word_count() - first;
+    rebind.triangle();
+    rebind.p.color_write_mask = 3;
+    first = rebind.ib.word_count();
+    rebind.bind();
+    assert(rebind.ib.word_count() - first < initial);
+    const Stream updated(rebind.ib);
+    assert(updated.regs.at(REG_A8XX_SP_MRT_BLEND_CNTL(0)) ==
+           SP_MRT_BLEND_CNTL_REG(A8XX, 0, .component_write_mask = 3u).value);
+    assert(updated.regs.at(REG_A8XX_SP_MRT_BLEND_CNTL(7)) == 0);
+    rebind.end();
+    rebind.start();
+    first = rebind.ib.word_count();
+    rebind.bind();
+    assert(rebind.ib.word_count() - first == initial);
+    rebind.end();
 
     Scene feedback;
     const auto sc = GRAS_SC_CNTL(A8XX, .single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE);
@@ -131,6 +223,14 @@ int main() {
     assert(nm_a830_single_tile(128, 128, NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR));
     panel.start(); panel.bind(); panel.triangle(); panel.end();
     assert(Stream(panel.ib).events == std::vector<unsigned>({CP_BLIT, CP_DRAW_INDX_OFFSET}));
+    // Loading an existing panel must not clear it or drain a nonexistent blit.
+    const unsigned clearedDrains = Stream(panel.ib).drains;
+    Scene loaded;
+    loaded.pass.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+    loaded.start(); loaded.bind(); loaded.triangle(); loaded.end();
+    const Stream load(loaded.ib);
+    assert(load.events == std::vector<unsigned>({CP_DRAW_INDX_OFFSET}));
+    assert(load.drains > 0 && load.drains < clearedDrains);
     // WindowServer recycles a heap VA from a 304x166 view for a 42x42 surface.
     Scene alias;
     auto &small = alias.res[5];
@@ -193,6 +293,19 @@ int main() {
     b.pass.depth_stencil = {.va = b.res[5].gpu_addr.va, .size_bytes = 65536, .width = 64, .height = 64,
         .stride_bytes = 256, .array_pitch_bytes = 24576, .pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8,
         .layout = NM_LAYOUT_TILED_6_3, .load_action = 2, .store_action = 1, .clear_value = {fui(1.f)}, .sample_count = 1};
+    // No color clear: either independent depth/stencil clear still needs
+    // visibility before the first draw, even with separate stencil actions.
+    for (uint32_t stencilLoad : {NM_LOAD_ACTION_LOAD, NM_LOAD_ACTION_CLEAR}) {
+        Scene z;
+        z.res[5] = b.res[5];
+        z.pass = b.pass;
+        z.pass.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+        z.pass.depth_stencil.load_action = stencilLoad == NM_LOAD_ACTION_LOAD ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_LOAD;
+        z.pass.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS | stencilLoad;
+        z.start();
+        const Stream setup(z.ib);
+        assert(setup.events == std::vector<unsigned>({CP_BLIT}) && !setup.clearPending);
+    }
     b.start();
     b.p.vfd_vertex_regid = 0xfc;
     b.p.blend_enable = 1;

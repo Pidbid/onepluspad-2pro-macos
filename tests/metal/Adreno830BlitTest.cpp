@@ -98,6 +98,31 @@ void testBuffers() {
     assert(copy.copies.size() == 2);
     assert((copy.copies[0] == std::vector<uint32_t>{0x40000, uint32_t(b+4), 2, uint32_t(a+8), 1}));
     assert((copy.copies[1] == std::vector<uint32_t>{1, uint32_t(b+4+0x100000), 2, uint32_t(a+8+0x100000), 1}));
+    // Decode the exact byte intervals, including a short final row and 64-bit addresses.
+    v[0] = b + 64; v[1] = a + 128;
+    for (uint32_t bytes : {4096u, 262144u, 3 * 262144u + 64u}) {
+        v[2] = bytes;
+        assert(run() == NM_EMIT_OK);
+        Stream aligned(ib);
+        assert(aligned.copies.empty());
+        uint64_t covered = 0;
+        for (const auto &regs : aligned.launches) {
+            assert((regs.at(0x8c17) & 255) == 131 && (regs.at(0xb2c0) & 255) == 131);
+            assert(addr(regs, 0xb2c2) == v[0] + covered && addr(regs, 0x8c18) == v[1] + covered);
+            assert(!regs.at(0x8501) && !regs.at(0x8503) && !regs.at(0x8505));
+            const auto br = regs.at(0x8506);
+            const auto width = (br & 0xffff) + 1, height = (br >> 16) + 1;
+            assert(regs.at(0x8502) == (width - 1) << 8 && regs.at(0x8504) == (height - 1) << 8);
+            assert(regs.at(0xb2c4) == (width * 16) << 3 && regs.at(0x8c1a) * 64 == width * 16);
+            covered += uint64_t(width) * height * 16;
+        }
+        assert(covered == bytes);
+    }
+    v[2] = 0x200000 - 64;
+    assert(run() == NM_EMIT_ERR_BOUNDS_OVERFLOW && !ib.word_count());
+    v[2] = 4096; v[4] = 1; v[1] = b + 128;
+    assert(run() == NM_EMIT_ERR_INVALID_ARGUMENT && !ib.word_count());
+    v[4] = 0;
     v[0] = b + 63; v[1] = a + 5; v[2] = 16384;
     assert(run() == NM_EMIT_OK);
     Stream unaligned(ib);

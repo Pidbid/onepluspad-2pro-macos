@@ -168,6 +168,40 @@ static bool noCopy(id<MTLDevice> dev, id<MTLCommandQueue> queue)
     return true;
 }
 
+static bool bulkTransfer(id<MTLDevice> dev, id<MTLCommandQueue> queue)
+{
+    // Two dependent copies in one encoder. Include a partial last row, nonzero
+    // offsets, high-bit data and guards on both sides of each destination.
+    constexpr NSUInteger size = 3 * 262144 + 64, capacity = size + 256;
+    auto src = [dev newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+    auto tmp = [dev newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+    auto dst = [dev newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+    if (!src.contents || !tmp.contents || !dst.contents) return false;
+    auto *input = static_cast<uint8_t *>(src.contents);
+    for (NSUInteger i = 0; i < capacity; ++i) input[i] = uint8_t(i * 37 + (i >> 8) + (i >> 18));
+    std::memset(tmp.contents, 0x37, capacity);
+    std::memset(dst.contents, 0xa5, capacity);
+    auto cb = [queue commandBuffer];
+    auto enc = [cb blitCommandEncoder];
+    [enc copyFromBuffer:src sourceOffset:64 toBuffer:tmp destinationOffset:128 size:size];
+    [enc copyFromBuffer:tmp sourceOffset:128 toBuffer:dst destinationOffset:192 size:size];
+    [enc endEncoding];
+    if (!finished(cb)) return false;
+    auto check = [&](id<MTLBuffer> buf, NSUInteger off, uint8_t guard) {
+        auto *out = static_cast<const uint8_t *>(buf.contents);
+        for (NSUInteger i = 0; i < capacity; ++i) {
+            const auto expected = i >= off && i < off + size ? input[i - off + 64] : guard;
+            if (out[i] != expected) {
+                std::fprintf(stderr, "bulk copy offset=%zu byte=%zu expected=%02x got=%02x\n",
+                             size_t(off), size_t(i), expected, out[i]);
+                return false;
+            }
+        }
+        return true;
+    };
+    return check(tmp, 128, 0x37) && check(dst, 192, 0xa5);
+}
+
 static bool transfer(id<MTLDevice> dev, id<MTLCommandQueue> queue)
 {
     id<MTLBuffer> src = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -594,7 +628,7 @@ int main(int argc, char **argv)
         } else if (systemImport || !std::strcmp(argv[1], "no-copy")) {
             ok = noCopy(dev, queue) && clientStorage(dev);
         } else if (!std::strcmp(argv[1], "blit")) {
-            ok = transfer(dev, queue);
+            ok = transfer(dev, queue) && bulkTransfer(dev, queue);
         } else {
             NSError *error = nil;
             auto lib = [dev newLibraryWithURL:[dir URLByAppendingPathComponent:@"runtime_examples.metallib"] error:&error];

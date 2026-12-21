@@ -1,0 +1,252 @@
+SPDX-License-Identifier: MIT
+Reuse unchanged render state within one encoder. Track independent AIR
+descriptor sets separately; the legacy shared table still sees both stages.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4717,7 +4717,7 @@
+     BOOL _pipelineStateDirty;
+     BOOL _depthStencilDirty;
+     BOOL _vertexBuffersDirty;
+-    BOOL _bindlessDirty;
++    BOOL _vertexTableDirty, _fragmentTableDirty;
+     BOOL _primitiveRestartEnabled;
+     BOOL _hasCustomPrimitiveRestartIndex;
+     uint32_t _primitiveRestartIndex;
+@@ -11865,7 +11865,7 @@
+     enc->_pipelineStateDirty = NO;
+     enc->_depthStencilDirty = NO;
+     enc->_vertexBuffersDirty = NO;
+-    enc->_bindlessDirty = YES;
++    enc->_vertexTableDirty = enc->_fragmentTableDirty = YES;
+     // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
+     // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
+     enc->_primitiveRestartEnabled = YES;
+@@ -14625,6 +14625,8 @@
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"render pipeline lacks compiled VS/FS IR3 shader BOs"];
+         return;
+     }
++    // Dynamic raster changes already mark the pipeline dirty independently.
++    if (_pipeline == pso) return;
+     _pipeline = pso;
+     [_cmdBuf->_retainedObjects addObject:pso];
+     _pipelineStateDirty = YES;
+@@ -14664,6 +14666,7 @@
+ 
+ - (void)setViewport:(MTLViewport)viewport {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
++    if (_viewportCount == 1 && !memcmp(&_viewports[0], &viewport, sizeof viewport)) return;
+     _viewports[0] = viewport;
+     _viewportCount = 1u;
+     [self _flushViewportsAndScissors];
+@@ -14684,6 +14687,7 @@
+ 
+ - (void)setScissorRect:(MTLScissorRect)rect {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
++    if (_scissorCount == 1 && !memcmp(&_scissors[0], &rect, sizeof rect)) return;
+     _scissors[0] = rect;
+     _scissorCount = 1u;
+     [self _flushViewportsAndScissors];
+@@ -14782,7 +14786,7 @@
+         _vertexOffsets[index] = 0;
+         _vertexSizes[index] = 0;
+         _vertexBuffersDirty = YES;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = YES;
+         return;
+     }
+     if (![buffer isKindOfClass:[NMV2Buffer class]]) return;
+@@ -14793,7 +14797,7 @@
+     _vertexSizes[index] = (uint64_t)(b->_length - offset);
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:b];
+     _vertexBuffersDirty = YES;
+-    _bindlessDirty = YES;
++    _vertexTableDirty = YES;
+ }
+ 
+ - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+@@ -14803,7 +14807,7 @@
+         _vertexOffsets[index] = (uint64_t)offset;
+         _vertexSizes[index] = (uint64_t)(b->_length - offset);
+         _vertexBuffersDirty = YES;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = YES;
+     }
+ }
+ 
+@@ -14825,7 +14829,7 @@
+     _vertexSizes[index] = 0;
+     if (!bytes || length == 0) {
+         _vertexBuffersDirty = YES;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = YES;
+         return;
+     }
+     if (length > 4096) {
+@@ -14848,21 +14852,21 @@
+     _vertexOffsets[index] = sliceOff;
+     _vertexSizes[index] = (uint64_t)length;
+     _vertexBuffersDirty = YES;
+-    _bindlessDirty = YES;
++    _vertexTableDirty = YES;
+ }
+ 
+ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     if (_ended || index >= kNMV2MaxTextureSlots) return;
+     if (!texture) {
+         _vertexTextures[index] = nil;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = YES;
+         return;
+     }
+     if (![texture isKindOfClass:[NMV2Texture class]]) return;
+     NMV2Texture *t = (NMV2Texture *)texture;
+     _vertexTextures[index] = t;
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:t];
+-    _bindlessDirty = YES;
++    _vertexTableDirty = YES;
+ }
+ 
+ - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+@@ -14875,14 +14879,14 @@
+     if (_ended || index >= kNMV2MaxSamplerSlots) return;
+     if (!sampler) {
+         _vertexSamplers[index] = nil;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = YES;
+         return;
+     }
+     if (![sampler isKindOfClass:[NMV2SamplerState class]]) return;
+     NMV2SamplerState *s = (NMV2SamplerState *)sampler;
+     _vertexSamplers[index] = s;
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:s];
+-    _bindlessDirty = YES;
++    _vertexTableDirty = YES;
+ }
+ 
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+@@ -14918,7 +14922,7 @@
+         _fragmentBuffers[index] = nil;
+         _fragmentOffsets[index] = 0;
+         _fragmentSizes[index] = 0;
+-        _bindlessDirty = YES;
++        _fragmentTableDirty = YES;
+         return;
+     }
+     if (![buffer isKindOfClass:[NMV2Buffer class]]) return;
+@@ -14928,7 +14932,7 @@
+     _fragmentOffsets[index] = (uint64_t)offset;
+     _fragmentSizes[index] = (uint64_t)(b->_length - offset);
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:b];
+-    _bindlessDirty = YES;
++    _fragmentTableDirty = YES;
+ }
+ 
+ - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+@@ -14937,7 +14941,7 @@
+     if (b && offset <= b->_length) {
+         _fragmentOffsets[index] = (uint64_t)offset;
+         _fragmentSizes[index] = (uint64_t)(b->_length - offset);
+-        _bindlessDirty = YES;
++        _fragmentTableDirty = YES;
+     }
+ }
+ 
+@@ -14958,7 +14962,7 @@
+     _fragmentOffsets[index] = 0;
+     _fragmentSizes[index] = 0;
+     if (!bytes || length == 0) {
+-        _bindlessDirty = YES;
++        _fragmentTableDirty = YES;
+         return;
+     }
+     if (length > 4096) {
+@@ -14980,21 +14984,21 @@
+     _fragmentTransientBuffers[index] = tbo;
+     _fragmentOffsets[index] = sliceOff;
+     _fragmentSizes[index] = (uint64_t)length;
+-    _bindlessDirty = YES;
++    _fragmentTableDirty = YES;
+ }
+ 
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     if (_ended || index >= kNMV2MaxTextureSlots) return;
+     if (!texture) {
+         _fragmentTextures[index] = nil;
+-        _bindlessDirty = YES;
++        _fragmentTableDirty = YES;
+         return;
+     }
+     if (![texture isKindOfClass:[NMV2Texture class]]) return;
+     NMV2Texture *t = (NMV2Texture *)texture;
+     _fragmentTextures[index] = t;
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:t];
+-    _bindlessDirty = YES;
++    _fragmentTableDirty = YES;
+ }
+ 
+ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+@@ -15007,14 +15011,14 @@
+     if (_ended || index >= kNMV2MaxSamplerSlots) return;
+     if (!sampler) {
+         _fragmentSamplers[index] = nil;
+-        _bindlessDirty = YES;
++        _fragmentTableDirty = YES;
+         return;
+     }
+     if (![sampler isKindOfClass:[NMV2SamplerState class]]) return;
+     NMV2SamplerState *s = (NMV2SamplerState *)sampler;
+     _fragmentSamplers[index] = s;
+     if (_cmdBuf) [_cmdBuf->_retainedObjects addObject:s];
+-    _bindlessDirty = YES;
++    _fragmentTableDirty = YES;
+ }
+ 
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+@@ -15121,7 +15125,7 @@
+             }
+         }
+         _pipelineStateDirty = NO;
+-        _bindlessDirty = YES;
++        _vertexTableDirty = _fragmentTableDirty = YES;
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
+             _depthBiasDirty = YES;
+         }
+@@ -15163,7 +15167,7 @@
+         _depthStencilDirty = NO;
+     }
+ 
+-    if (_bindlessDirty) {
++    if (_vertexTableDirty || _fragmentTableDirty) {
+         auto emitStageBindless = [&](uint32_t bindlessSlot,
+                                      BOOL usesArgbuf,
+                                      BOOL hasRefl,
+@@ -15389,7 +15393,9 @@
+             // Phase 3 Layer 8A: Full VS/FS bindless isolation:
+             //   desc_set=0 (SP_GFX_BINDLESS_BASE[0]) = Vertex stage ONLY
+             //   desc_set=1 (SP_GFX_BINDLESS_BASE[1]) = Fragment stage ONLY (+ FB fetch)
+-            if (!emitStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
++            // Tables and their resource leases live through this pass. A new PSO
++            // invalidates both layouts, including inline samplers and fetch slots.
++            if (_vertexTableDirty && !emitStageBindless(0u, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                                    _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                    _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+                                    _vertexBuffers, _vertexTransientBuffers, _vertexOffsets, _vertexSizes,
+@@ -15400,7 +15406,7 @@
+                                    0u)) {
+                 return NO;
+             }
+-            if (!emitStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
++            if (_fragmentTableDirty && !emitStageBindless(1u, _pipeline->_fsUsesArgbufSlots, _pipeline->_fsHasBindingReflection,
+                                    _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
+                                    _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
+                                    _fragmentBuffers, _fragmentTransientBuffers, _fragmentOffsets, _fragmentSizes,
+@@ -15425,7 +15431,7 @@
+                 return NO;
+             }
+         }
+-        _bindlessDirty = NO;
++        _vertexTableDirty = _fragmentTableDirty = NO;
+     }
+ 
+     // Emit VFD vertex buffers AFTER bindless so any writable setVertexBytes: slot promoted from
