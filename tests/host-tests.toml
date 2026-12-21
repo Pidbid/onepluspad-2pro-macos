@@ -2403,6 +2403,27 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_command_queue_descriptor.py "
 '''
 
 [[test]]
+name = "metal-attribute-stride-probe-build"
+paths = ["tests/metal/attribute_stride_probe.mm"]
+needs = ["METAL_SDK"]
+run = '''
+xcrun clang++ -isysroot "$METAL_SDK" -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal/attribute_stride_probe.mm -o "$OUT/probe"
+'''
+
+[[test]]
+name = "metal-attribute-stride-bridge"
+paths = [
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/submit_frontend.py",
+  "tests/metal/test_attribute_stride_bridge.py",
+  "tests/metal/test_attribute_stride.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_attribute_stride_bridge.py "$OUT"
+'''
+
+[[test]]
 name = "metal-indirect-argument-layout-bridge"
 paths = [
   "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",

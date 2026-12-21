@@ -52,16 +52,6 @@ NBCommandBuffer parallelRenderCommandEncoderWithDescriptor:
 NBCommandBuffer resourceStateCommandEncoder
 NBCommandBuffer resourceStateCommandEncoderWithDescriptor:
 
-[gap: attribute-stride bindings: the runtime has them (render/vertex_strides.rs, compute.rs set_*_with_stride), the bridge exports none]
-NBComputeEncoder setBuffer:offset:attributeStride:atIndex:
-NBComputeEncoder setBufferOffset:attributeStride:atIndex:
-NBComputeEncoder setBuffers:offsets:attributeStrides:withRange:
-NBComputeEncoder setBytes:length:attributeStride:atIndex:
-NBRenderEncoder setVertexBuffer:offset:attributeStride:atIndex:
-NBRenderEncoder setVertexBufferOffset:attributeStride:atIndex:
-NBRenderEncoder setVertexBuffers:offsets:attributeStrides:withRange:
-NBRenderEncoder setVertexBytes:length:attributeStride:atIndex:
-
 [gap: queue-stage barriers (barrierAfterQueueStages:beforeStages:): no runtime counterpart]
 NBBlitEncoder barrierAfterQueueStages:beforeStages:
 NBComputeEncoder barrierAfterQueueStages:beforeStages:

@@ -61,8 +61,8 @@ extern "C" void __sanitizer_malloc_hook(const volatile void *, size_t size) {
     if (size == payloadSize) ++payloadAllocations;
 }
 static thread_local unsigned byteCalls;
-static bool nmb_encoder_set_bytes(int, unsigned stage, const void *bytes, size_t n, unsigned index) {
-    assert(stage==1 && index==2);
+static bool nmb_encoder_set_bytes(int, unsigned stage, const void *bytes, size_t n, uint64_t stride, unsigned index) {
+    assert(stage==1 && index==2 && stride==(bytes ? 24 : UINT64_MAX));
     ++byteCalls;
     if (bytes) {
         assert(n==payloadSize);
@@ -77,7 +77,7 @@ struct Buffer {
     bool committed=false,failedLocally=false,dumpReadback=false;
     int _handle=0,_handlers=1,_schedulingHandlers=2;
     unsigned errors=0;
-    void create(),commit(),complete(),waitUntilCompleted(),waitUntilScheduled(),setBytes(const void *,size_t);
+    void create(),commit(),complete(),waitUntilCompleted(),waitUntilScheduled(),setBytes(const void *,size_t,uint64_t);
     bool dumpCapture();
     void check(bool ok) { if (!ok) ++errors; }
 };
@@ -151,10 +151,10 @@ static void testBytes() {
     std::array<uint8_t,payloadSize> bytes;
     bytes.fill(123);
     const unsigned before=payloadAllocations;
-    buffer.setBytes(bytes.data(),bytes.size());
+    buffer.setBytes(bytes.data(),bytes.size(),24);
     bytes.fill(0);
-    buffer.setBytes(nullptr,0);
-    buffer.setBytes(nullptr,9);
+    buffer.setBytes(nullptr,0,UINT64_MAX);
+    buffer.setBytes(nullptr,9,UINT64_MAX);
     assert(byteCalls==0);
     batch.run();
     assert(byteCalls==3 && buffer.errors==1);

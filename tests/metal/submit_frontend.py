@@ -53,7 +53,7 @@ def emit(src, out):
     # Keep the async allocation, lambda capture, production wrappers and batch storage.
     # Only the Objective-C result message is mapped to its C++ test endpoint.
     encode = encode.split('what:"setBytes"];return;}', 1)[1]
-    add('void Buffer::setBytes(const void *bytes, size_t length) { auto *self=this; unsigned stage=1,index=2;')
+    add('void Buffer::setBytes(const void *bytes, size_t length, uint64_t stride) { auto *self=this; unsigned stage=1,index=2;')
     add(encode.replace('[self check:', 'self->check(').replace(' what:"setBytes"]', ')'))
     (out / 'submit_frontend.inc').write_text('\n'.join(parts))
 

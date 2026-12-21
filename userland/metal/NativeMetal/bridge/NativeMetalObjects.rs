@@ -2946,7 +2946,8 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
                 inputs.attributes.insert(i as u32, VertexAttributeDescriptor::new(raw::<VertexFormat>(a.format, "vertex format")?,
                                                                                     a.offset as u32, a.buffer as u32));
                 if let Some(l) = d.layouts.get(a.buffer as usize) {
-                    let mut layout = VertexBufferLayoutDescriptor::new(Some(l.stride as u32));
+                    // MTLBufferLayoutStrideDynamic means the encoder supplies the stride at each bind.
+                    let mut layout = VertexBufferLayoutDescriptor::new((l.stride != u64::MAX).then_some(l.stride as u32));
                     layout.step_function = raw::<VertexStepFunction>(l.step_function, "step function")?;
                     layout.step_rate = l.step_rate as u32;
                     inputs.layouts.insert(a.buffer as u32, layout);
@@ -4587,15 +4588,18 @@ fn bad_stage(stage: u32) -> String {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, index: u32) -> bool {
+pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, buffer: *mut NmbBuffer, offset: u64, stride: u64,
+                                         index: u32) -> bool {
     guard(false, || {
         let buffer = optional(buffer)?.map(|b| b.0.live()).transpose()?;
         let buffer = buffer.as_deref();
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_buffer(buffer, offset, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer(buffer, offset, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer(buffer, offset, index),
-            (NmbEncoder::Render(r), TILE) => r.set_tile_buffer(buffer, offset, index),
+        match (get_mut(encoder)?, stage, stride) {
+            (NmbEncoder::Compute(c), COMPUTE, u64::MAX) => c.set_buffer(buffer, offset, index),
+            (NmbEncoder::Compute(c), COMPUTE, _) => c.set_buffer_with_stride(buffer, offset, stride, index),
+            (NmbEncoder::Render(r), VERTEX, u64::MAX) => r.set_vertex_buffer(buffer, offset, index),
+            (NmbEncoder::Render(r), VERTEX, _) => r.set_vertex_buffer_with_stride(buffer, offset, stride, index),
+            (NmbEncoder::Render(r), FRAGMENT, _) => r.set_fragment_buffer(buffer, offset, index),
+            (NmbEncoder::Render(r), TILE, _) => r.set_tile_buffer(buffer, offset, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer"))?;
@@ -4604,13 +4608,16 @@ pub extern "C" fn nmb_encoder_set_buffer(encoder: *mut NmbEncoder, stage: u32, b
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage: u32, offset: u64, index: u32) -> bool {
+pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage: u32, offset: u64, stride: u64,
+                                                index: u32) -> bool {
     guard(false, || {
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_buffer_offset(offset, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_buffer_offset(offset, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_buffer_offset(offset, index),
-            (NmbEncoder::Render(r), TILE) => r.set_tile_buffer_offset(offset, index),
+        match (get_mut(encoder)?, stage, stride) {
+            (NmbEncoder::Compute(c), COMPUTE, u64::MAX) => c.set_buffer_offset(offset, index),
+            (NmbEncoder::Compute(c), COMPUTE, _) => c.set_buffer_offset_with_stride(offset, stride, index),
+            (NmbEncoder::Render(r), VERTEX, u64::MAX) => r.set_vertex_buffer_offset(offset, index),
+            (NmbEncoder::Render(r), VERTEX, _) => r.set_vertex_buffer_offset_with_stride(offset, stride, index),
+            (NmbEncoder::Render(r), FRAGMENT, _) => r.set_fragment_buffer_offset(offset, index),
+            (NmbEncoder::Render(r), TILE, _) => r.set_tile_buffer_offset(offset, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set buffer offset"))?;
@@ -4621,19 +4628,21 @@ pub extern "C" fn nmb_encoder_set_buffer_offset(encoder: *mut NmbEncoder, stage:
 /// # Safety
 /// `bytes` holds `length` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage: u32, bytes: *const c_void, length: usize, index: u32)
-                                               -> bool {
+pub unsafe extern "C" fn nmb_encoder_set_bytes(encoder: *mut NmbEncoder, stage: u32, bytes: *const c_void, length: usize, stride: u64,
+                                               index: u32) -> bool {
     guard(false, || {
         if bytes.is_null() {
             return Err("null bytes".into());
         }
         // SAFETY: the caller's contract.
         let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length) };
-        match (get_mut(encoder)?, stage) {
-            (NmbEncoder::Compute(c), COMPUTE) => c.set_bytes(bytes, index),
-            (NmbEncoder::Render(r), VERTEX) => r.set_vertex_bytes(bytes, index),
-            (NmbEncoder::Render(r), FRAGMENT) => r.set_fragment_bytes(bytes, index),
-            (NmbEncoder::Render(r), TILE) => r.set_tile_bytes(bytes, index),
+        match (get_mut(encoder)?, stage, stride) {
+            (NmbEncoder::Compute(c), COMPUTE, u64::MAX) => c.set_bytes(bytes, index),
+            (NmbEncoder::Compute(c), COMPUTE, _) => c.set_bytes_with_stride(bytes, stride, index),
+            (NmbEncoder::Render(r), VERTEX, u64::MAX) => r.set_vertex_bytes(bytes, index),
+            (NmbEncoder::Render(r), VERTEX, _) => r.set_vertex_bytes_with_stride(bytes, stride, index),
+            (NmbEncoder::Render(r), FRAGMENT, _) => r.set_fragment_bytes(bytes, index),
+            (NmbEncoder::Render(r), TILE, _) => r.set_tile_bytes(bytes, index),
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set bytes"))?;
