@@ -49,6 +49,8 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     pack = runpy.run_path(str(ROOT / 'tools/installer-pack'))
     parser.add_argument('--layout', choices=pack['LAYOUTS'], required=True)
+    parser.add_argument('--update-only', action='store_true',
+                        help='Use an update-<layout> manifest for the existing System and the new Project')
     args = parser.parse_args()
     base, plugin, out = (p.resolve() for p in (args.base, args.plugin, args.output))
     require(not out.exists() and not any(out.is_relative_to(p) for p in (ROOT, base, plugin)),
@@ -66,11 +68,18 @@ def main():
     source = base / 'desktop/volumes'
     disk = source / 'disk.img'
     seed = source / 'scratch-disk.img'
-    ref = json.loads((base / ('bundle-' + args.layout) / 'install.json').read_text())
+    prefix = 'update-' if args.update_only else 'bundle-'
+    ref = json.loads((base / (prefix + args.layout) / 'install.json').read_text())
+    # Starting with 0.14 the recipe stamp keys the build cache, not an update.
+    # Both routes bind the actual system code to the disk via root_code().
     require(ref['layout'] == args.layout and ref['version'] == (ROOT / 'VERSION').read_text().strip() and
-            ref['disk_bytes'] == disk.stat().st_size and ref['root_code_sha256'] == pack['root_code'](disk) and
-            ref['root_inputs_sha256'] == pack['recorded_inputs'](source / root_inputs.STAMP, disk) and
-            ref['root_inputs_sha256'] == root_inputs.identity(False), 'Wrong system disk, layout or source baseline')
+            ref['format'] == (pack['UPDATE_FORMAT'] if args.update_only else 2) and
+            ref['disk_bytes'] == disk.stat().st_size and ref['root_code_sha256'] == pack['root_code'](disk),
+            'Wrong system disk, layout or source baseline')
+    if not args.update_only:
+        stamp = root_inputs.recorded(source / root_inputs.STAMP)
+        require(stamp and stamp['disk_stat'] == root_inputs.disk_stat(disk) and
+                stamp['root_inputs_sha256'] == root_inputs.identity(False), 'Wrong system recipe or disk binding')
     require(sha(base / 'BOOT.BIN') == ref['files']['payload']['sha256'], 'Baseline payload differs from bundle')
     previous = json.loads((source / 'inventory.json').read_text())
     require(trust_gate.gate(previous, disk, seed, [base / 'BOOT.BIN'], source / 'scratch-project.img'),
