@@ -1,0 +1,82 @@
+SPDX-License-Identifier: MIT
+Keep read-only vertex byte tables across compatible pipeline changes, not across passes.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4722,6 +4722,30 @@
+     }
+ };
+ 
++// Pipeline binds leave SP_GFX_BINDLESS_BASE[0] intact. A table containing
++// only immutable setVertexBytes slices can survive a change of fragment
++// shader when both VS layouts interpret every occupied slot identically.
++// Never suppress a hazard or staging check for an external or writable BO.
++static bool nm_v2_keep_vertex_table(NMV2RenderPipelineState *bound,
++                                    NMV2RenderPipelineState *next,
++                                    const NMV2RenderSlots &slots,
++                                    NMV2TransientBO *const *buffers) {
++    if (!bound || !bound->_fsUsesDescSet1 || !next->_fsUsesDescSet1 ||
++        bound->_vsUsesArgbufSlots || next->_vsUsesArgbufSlots ||
++        bound->_vsInlineSamplerCount || next->_vsInlineSamplerCount ||
++        slots.samplers || slots.textures[0] || slots.textures[1]) return false;
++    const uint32_t mask = slots.buffers;
++    if (mask & (bound->_vsUboSlotMask ^ next->_vsUboSlotMask)) return false;
++    const uint32_t storage = mask & ~next->_vsUboSlotMask;
++    if (storage && (!bound->_vsHasBindingReflection || !next->_vsHasBindingReflection ||
++                    (storage & (bound->_vsRwBufSlotMask | next->_vsRwBufSlotMask)))) return false;
++    for (uint32_t bits = mask; bits; bits &= bits - 1) {
++        NMV2TransientBO *slice = buffers[__builtin_ctz(bits)];
++        if (!slice || slice->_isStandaloneWritable) return false;
++    }
++    return true;
++}
++
+ static constexpr uint32_t kNMV2RecentViewCount = 4;
+ 
+ // A pass retains every bound texture, PSO and arena chunk until retirement.
+@@ -4785,6 +4809,7 @@
+     NMV2VisibleFunctionTable *_fragmentVFTs[kNMV2MaxComputeBufferSlots];
+ @private
+     NMV2RenderSlots _vertexSlots, _fragmentSlots;
++    NMV2RenderPipelineState *_vertexTablePipeline;
+     NMV2Buffer *_lastIndexBuffer;
+     NMV2Texture *_recentViews[kNMV2RecentViewCount];
+     uint32_t _viewDescriptors[kNMV2RecentViewCount][NM_A830_BINDLESS_DESC_BYTES / sizeof(uint32_t)];
+@@ -15188,7 +15213,10 @@
+             }
+         }
+         _pipelineStateDirty = NO;
+-        _vertexTableDirty = _fragmentTableDirty = YES;
++        if (!_vertexTableDirty)
++            _vertexTableDirty = !nm_v2_keep_vertex_table(_vertexTablePipeline, _pipeline,
++                                                         _vertexSlots, _vertexTransientBuffers);
++        _fragmentTableDirty = YES;
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u) {
+             _depthBiasDirty = YES;
+         }
+@@ -15513,8 +15541,7 @@
+             // Phase 3 Layer 8A: Full VS/FS bindless isolation:
+             //   desc_set=0 (SP_GFX_BINDLESS_BASE[0]) = Vertex stage ONLY
+             //   desc_set=1 (SP_GFX_BINDLESS_BASE[1]) = Fragment stage ONLY (+ FB fetch)
+-            // Tables and their resource leases live through this pass. A new PSO
+-            // invalidates both layouts, including inline samplers and fetch slots.
++            // Tables and their resource leases live through this pass.
+             if (_vertexTableDirty && !emitStageBindless(0u, _vertexSlots, _pipeline->_vsUsesArgbufSlots, _pipeline->_vsHasBindingReflection,
+                                    _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                    _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+@@ -15552,6 +15579,7 @@
+                 return NO;
+             }
+         }
++        if (_vertexTableDirty) _vertexTablePipeline = _pipeline;
+         _vertexTableDirty = _fragmentTableDirty = NO;
+     }
+ 
+@@ -15956,6 +15984,7 @@
+     if (_ended) return;
+     _ended = YES;
+     _lastIndexBuffer = nil;
++    _vertexTablePipeline = nil;
+     for (auto &view : _recentViews) view = nil;
+     for (auto &table : _tables) table = {};
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
