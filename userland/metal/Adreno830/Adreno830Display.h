@@ -64,8 +64,10 @@ public:
     }
     void finish(uint64_t ticket, bool submitted) {
         call(ticket, submitted ? kDisplayHoldOpTakeOrEnd : kDisplayHoldOpAbandon);
-        busy.clear(std::memory_order_release);
     }
+    // A second display frame must not run ahead of scheduling callbacks.
+    // Only the local admission gate stays busy, not the kernel swap.
+    void scheduled() { busy.clear(std::memory_order_release); }
 };
 
 } // namespace adreno830

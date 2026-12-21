@@ -64,12 +64,12 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
              cb->_hasShadowAtCommit = hasShadow;
 +            // Only an immediately runnable direct display write can overlap
 +            // the next frame. Never hold a swap behind a predecessor, event,
-+            // shadow copy, callback or an in-progress submit on this queue.
++            // shadow copy or an in-progress submit on this queue.
 +            if (display && !onSubmitQ && !tNMV2ActiveSubmitQueue && !_submitExecuting &&
 +                !_pendingSubmitCount && _enqueuedOrder.firstObject == cb && commitSt &&
 +                !hasShadow && !cb->_waitFlagAtCommit && !cb->_hasSegmentsAtCommit &&
 +                !cb->_error && cb->_batch && cb->_hasGpuCommands && !cb->_inRenderPass &&
-+                !cb->_scheduledHandlers.count && !cb->_pendingEventSignals.count) {
++                !cb->_pendingEventSignals.count) {
 +                for (const auto &d : cb->_curBatchDirectAccesses) {
 +                    if (d.isWrite && (d.range.iosurfaceId || d.range.fallbackSurfPtr)) {
 +                        cb->_displayTicket = cb->_backendBox->_display.take();
@@ -99,7 +99,19 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
  }
  - (void)_drainSubmitWorker {
      NMV2DeviceState *st = nm_v2_state(_device);
-@@ -10963,6 +10985,14 @@
+@@ -9403,6 +9425,11 @@
+     [_waitCond lock];
+     _resolvedCallbackQueuePtr = (__bridge const void *)cbQ;
+     _submitDone = YES;
+     _scheduledHandlersDone = YES;
++    // A late handler can re-enter this drainer. Release admission only once.
++    if (_displayTicket) {
++        _displayTicket = 0;
++        _backendBox->_display.scheduled();
++    }
+     [_waitCond broadcast];
+     [_waitCond unlock];
+@@ -10963,6 +10990,13 @@
          }
      }
  
@@ -108,13 +120,12 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
 +    // This is not GPU retirement: leases and callbacks stay on their old path.
 +    if (_displayTicket) {
 +        _backendBox->_display.finish(_displayTicket, commitRc == NM_V2_OK && submittedFence != 0);
-+        _displayTicket = 0;
 +    }
 +
      // Fix one immutable callback queue per CB for both scheduled and completed phases so
      // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
      dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
-@@ -11113,7 +11143,7 @@
+@@ -11113,7 +11147,7 @@
  }
  - (void)commit {
      if (_queue) {
@@ -123,7 +134,7 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
          return;
      }
      [self _registerCommittedShadowWritesIfNeeded];
-@@ -11138,7 +11168,7 @@
+@@ -11138,7 +11172,7 @@
  }
  - (BOOL)commitAndWaitUntilSubmitted {
      if (_queue) {
@@ -132,7 +143,7 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
      } else {
          [self commit];
      }
-@@ -11209,7 +11239,7 @@
+@@ -11209,7 +11243,7 @@
  - (void)waitUntilScheduled {
      if ([self status] < MTLCommandBufferStatusCommitted) {
          if (_queue) {
@@ -141,7 +152,7 @@ Keep the synchronous path for non-display work, predecessors, dependencies and r
          } else {
              [self commit];
          }
-@@ -11230,7 +11260,7 @@
+@@ -11230,7 +11264,7 @@
  - (void)waitUntilCompleted {
      if ([self status] < MTLCommandBufferStatusCommitted) {
          if (_queue) {
