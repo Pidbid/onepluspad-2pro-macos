@@ -202,6 +202,77 @@ static bool bulkTransfer(id<MTLDevice> dev, id<MTLCommandQueue> queue)
     return check(tmp, 128, 0x37) && check(dst, 192, 0xa5);
 }
 
+@protocol StencilUsage
+- (BOOL)readsStencil;
+@end
+
+static bool stencilUsage(id<MTLDevice> dev)
+{
+    auto desc = [MTLDepthStencilDescriptor new];
+    desc.depthCompareFunction = MTLCompareFunctionLessEqual;
+    desc.depthWriteEnabled = YES;
+    auto check = [&](bool enabled) {
+        id<StencilUsage> state = (id<StencilUsage>)[dev newDepthStencilStateWithDescriptor:desc];
+        return state && bool([state readsStencil]) == enabled;
+    };
+    if (!check(false)) return false;
+    desc.frontFaceStencil = [MTLStencilDescriptor new];
+    desc.backFaceStencil = [MTLStencilDescriptor new];
+    if (!check(false)) return false;
+    desc.frontFaceStencil.stencilCompareFunction = MTLCompareFunctionNever;
+    if (!check(true)) return false;
+    desc.frontFaceStencil = nil;
+    desc.backFaceStencil.depthFailureOperation = MTLStencilOperationReplace;
+    return check(true);
+}
+
+static bool bufferViewCopy(id<MTLDevice> dev, id<MTLCommandQueue> queue)
+{
+    constexpr NSUInteger pitch = 256, width = 45, height = 29, length = pitch * (height + 2);
+    auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                  width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    auto src = [dev newTextureWithDescriptor:desc];
+    auto seed = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+    auto backing = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+    auto readback = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+    desc.storageMode = MTLStorageModeShared;
+    auto dst = [backing newTextureWithDescriptor:desc offset:pitch bytesPerRow:pitch];
+    if (!src || !dst || !seed.contents || !backing.contents || !readback.contents) return false;
+    auto *data = static_cast<uint8_t *>(seed.contents);
+    for (NSUInteger i = 0; i < length; ++i) data[i] = uint8_t(i * 3 + i / pitch);
+    for (NSUInteger x : {16u, 17u, 35u}) {
+        std::memset(backing.contents, 0xa5, length);
+        std::memset(readback.contents, 0, length);
+        auto cb = [queue commandBuffer];
+        auto blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:seed sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:0
+                  sourceSize:MTLSizeMake(width, height, 1) toTexture:src destinationSlice:0
+            destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(3, 5, 0)
+                   sourceSize:MTLSizeMake(11, 9, 1) toTexture:dst destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(x, height - 9, 0)];
+        // The next GPU operation must see the write, even when detiling required staging.
+        [blit copyFromBuffer:backing sourceOffset:0 toBuffer:readback destinationOffset:0 size:length];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const bool outside = x + 11 > width;
+        if (outside ? (cb.status != MTLCommandBufferStatusError || !cb.error) :
+                      (cb.status != MTLCommandBufferStatusCompleted || cb.error)) return false;
+        std::array<uint8_t, length> expected;
+        expected.fill(0xa5);
+        if (!outside) {
+            for (unsigned row = 0; row < 9; ++row)
+                std::memcpy(expected.data() + (height - 8 + row) * pitch + x * 4,
+                            data + (5 + row) * pitch + 3 * 4, 11 * 4);
+            if (std::memcmp(readback.contents, expected.data(), length)) return false;
+        }
+        if (std::memcmp(backing.contents, expected.data(), length)) return false;
+    }
+    return true;
+}
+
 static bool transfer(id<MTLDevice> dev, id<MTLCommandQueue> queue)
 {
     id<MTLBuffer> src = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
@@ -662,7 +733,7 @@ static bool render(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib,
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|no-copy|system-no-copy|blit|fence|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
+        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|no-copy|system-no-copy|blit|stencil|buffer-view|fence|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
         NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
         const bool systemGraph = !std::strcmp(argv[1], "system-graph");
         const bool graph = systemGraph || !std::strcmp(argv[1], "graph");
@@ -696,6 +767,10 @@ int main(int argc, char **argv)
             ok = noCopy(dev, queue) && clientStorage(dev);
         } else if (!std::strcmp(argv[1], "fence")) {
             ok = fenceTransfer(dev, queue);
+        } else if (!std::strcmp(argv[1], "stencil")) {
+            ok = stencilUsage(dev);
+        } else if (!std::strcmp(argv[1], "buffer-view")) {
+            ok = bufferViewCopy(dev, queue);
         } else if (!std::strcmp(argv[1], "blit")) {
             ok = transfer(dev, queue) && bulkTransfer(dev, queue);
         } else {

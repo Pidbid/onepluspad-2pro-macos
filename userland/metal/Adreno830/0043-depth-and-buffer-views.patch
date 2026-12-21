@@ -1,0 +1,59 @@
+SPDX-License-Identifier: MIT
+Normalize inert stencil faces and detile subregions into buffer-backed textures.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -370,6 +370,9 @@
+     const uint32_t fail = nm_v2_map_stencil_op(sd.stencilFailureOperation) & 0x7u;
+     const uint32_t zpass = nm_v2_map_stencil_op(sd.depthStencilPassOperation) & 0x7u;
+     const uint32_t zfail = nm_v2_map_stencil_op(sd.depthFailureOperation) & 0x7u;
++    // Metal materializes default faces even for depth-only descriptors. Always
++    // with three Keep operations neither rejects fragments nor modifies stencil.
++    if (cmp == NM_COMPARE_ALWAYS && !fail && !zpass && !zfail) return 0u;
+     return (1u << 16) | cmp | (fail << 4) | (zpass << 8) | (zfail << 12);
+ }
+ 
+@@ -12538,6 +12541,32 @@
+         return;
+     }
+ 
++    // Detile directly into a buffer-backed 2D view. The buffer transfer checks
++    // the parent span, not the view rectangle, and orders unaligned staging.
++    if ((s->_layout == NM_LAYOUT_TILED_6_3 || s->_layout == NM_LAYOUT_UBWC_4) &&
++        d->_layout == NM_LAYOUT_LINEAR && d->_parentBuffer && !d->_gpuReadOnly &&
++        s->_desc.textureType == MTLTextureType2D && d->_desc.textureType == MTLTextureType2D &&
++        s->_desc.sampleCount == 1 && d->_desc.sampleCount == 1 &&
++        s->_nmPixelFormat == d->_nmPixelFormat && s->_desc.pixelFormat == d->_desc.pixelFormat &&
++        !sourceLevel && !sourceSlice && !sourceOrigin.z && sourceSize.depth == 1 &&
++        !destinationLevel && !destinationSlice && !destinationOrigin.z) {
++        const NSUInteger x = destinationOrigin.x, y = destinationOrigin.y;
++        const NSUInteger cpp = nm_v2_bytes_per_pixel(d->_nmPixelFormat);
++        if (!cpp || x > d->_desc.width || sourceSize.width > d->_desc.width - x ||
++            y > d->_desc.height || sourceSize.height > d->_desc.height - y) {
++            @synchronized(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture outside buffer texture");
++            }
++            return;
++        }
++        const NSUInteger offset = d->_bufferOffset + y * d->_bytesPerRow + x * cpp;
++        [_cmdBuf->_retainedObjects addObject:d];
++        [self copyFromTexture:s sourceSlice:0 sourceLevel:0 sourceOrigin:sourceOrigin sourceSize:sourceSize
++                    toBuffer:d->_parentBuffer destinationOffset:offset destinationBytesPerRow:d->_bytesPerRow
++                    destinationBytesPerImage:0 options:MTLBlitOptionNone];
++        return;
++    }
++
+     // D2-P0.5: Non-zero origin / mip / slice / 3D depth / sub-rect copy.
+     if (s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR ||
+         (s->_desc && s->_desc.sampleCount > 1) || (d->_desc && d->_desc.sampleCount > 1)) {
+@@ -19343,9 +19372,9 @@
+         // Leaving back nil packs 0 (disabled) for back-face stencil while keeping front enabled.
+         MTLStencilDescriptor *front = descriptor.frontFaceStencil;
+         MTLStencilDescriptor *back = descriptor.backFaceStencil;
+-        ds->_stencilEnable = (front != nil || back != nil) ? 1u : 0u;
+         ds->_stencilFrontWord = nm_v2_pack_stencil_word(front);
+         ds->_stencilBackWord = nm_v2_pack_stencil_word(back);
++        ds->_stencilEnable = ds->_stencilFrontWord || ds->_stencilBackWord;
+         ds->_stencilFrontReadMask = (uint8_t)(front ? (front.readMask & 0xFFu) : 0xFFu);
+         ds->_stencilBackReadMask = (uint8_t)(back ? (back.readMask & 0xFFu) : 0xFFu);
+         ds->_stencilFrontWriteMask = (uint8_t)(front ? (front.writeMask & 0xFFu) : 0x00u);
