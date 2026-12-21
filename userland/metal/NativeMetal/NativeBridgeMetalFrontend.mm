@@ -4353,6 +4353,19 @@ static uint64_t encodeCommandOf(id object) {
  if(!_stateCache.updateViewport(values.data()))return;
  ENCODE([self check:nmb_render_set_viewport(self.handle,values.data()) what:"setViewport"]);
 }
+- (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings {
+ // Copy the caller's offsets before ENCODE defers the call. capabilities.rs: MAX_VERTEX_AMPLIFICATION.
+ std::array<uint32_t,8*2> values{};
+ const bool mapped=mappings!=nullptr;
+ if(mapped) {
+  if(count>values.size()/2){[self.commandBuffer refuse:@"invalid view mappings"];return;}
+  for(NSUInteger i=0;i<count;i++) {
+   values[2*i]=mappings[i].viewportArrayIndexOffset;
+   values[2*i+1]=mappings[i].renderTargetArrayIndexOffset;
+  }
+ }
+ ENCODE([self check:nmb_render_set_vertex_amplification_count(self.handle,count,mapped?values.data():nullptr) what:"setVertexAmplificationCount"]);
+}
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)count {
  if(!v || !count || count>16){[self.commandBuffer refuse:@"invalid viewport array"];return;}
  if(count==1){[self setViewport:v[0]];return;}
@@ -5949,6 +5962,7 @@ static bool renderDescriptor(MTLRenderPipelineDescriptor *d,NBRenderDescriptor *
  }
  p->depth_format=d.depthAttachmentPixelFormat;p->stencil_format=d.stencilAttachmentPixelFormat;p->samples=singleSample()?1:d.rasterSampleCount;
  p->topology=d.inputPrimitiveTopology;p->rasterization=d.rasterizationEnabled;p->indirect=d.supportIndirectCommandBuffers;
+ p->max_vertex_amplification_count=d.maxVertexAmplificationCount;
  if(MTLVertexDescriptor *v=d.vertexDescriptor) {
   for(unsigned i=0;i<31;i++) {
    MTLVertexAttributeDescriptor *a=v.attributes[i];if(a.format==MTLVertexFormatInvalid)continue;

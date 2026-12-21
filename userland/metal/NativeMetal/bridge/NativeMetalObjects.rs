@@ -23,7 +23,8 @@ use metal2vulkan_runtime::{
     BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, Error as RuntimeError, FamilyRow, FeatureRow, GpuFamily, MemoryKind, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
     ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction, SurfaceYCbCrMatrix,
     Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, StoreActionOptions, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, StoreActionOptions, Texture, TextureDescriptor,
+    VertexAmplificationViewMapping, Viewport, VisibilityResultMode,
 };
 use crate::purge::{Cause, Purge, Resource};
 use std::cell::RefCell;
@@ -2833,6 +2834,7 @@ pub struct NmbRenderPipelineDescriptor {
     pub fragment_preloaded_count: u64,
     /// `supportIndirectCommandBuffers`: an indirect command may name the state.
     pub indirect: u64,
+    pub max_vertex_amplification_count: u64,
 }
 
 /// A post-tessellation vertex function's state; `tessellates` 0 leaves the descriptor's tessellation unset.
@@ -2935,6 +2937,7 @@ fn render_descriptor(descriptor: *const NmbRenderPipelineDescriptor) -> Result<R
         out.stencil_format = optional_format(d.stencil_format)?;
         out.raster_sample_count = d.samples.max(1) as u32;
         out.input_primitive_topology = raw::<PrimitiveTopologyClass>(d.topology, "topology")?;
+        out.max_vertex_amplification_count = count32(d.max_vertex_amplification_count, "max vertex amplification count")?;
         out.rasterization_enabled = d.rasterization != 0;
         out.support_indirect_command_buffers = d.indirect != 0;
         if d.vertex_inputs != 0 {
@@ -5115,6 +5118,26 @@ pub extern "C" fn nmb_function_constant_name_size(function: *const NmbFunction, 
     guard(0, || {
         let constants = get(function)?.0.function_constants_dictionary().map_err(e("function constants"))?;
         Ok(constants.iter().nth(at as usize).ok_or("no such constant")?.0.len() + 1)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_vertex_amplification_count(encoder: *mut NmbEncoder, count: u64, values: *const u32) -> bool {
+    guard(false, || {
+        let mut views = [VertexAmplificationViewMapping::default(); 8]; // capabilities.rs: MAX_VERTEX_AMPLIFICATION
+        let mappings = if values.is_null() {
+            None
+        } else {
+            if count > views.len() as u64 { return Err("invalid view mappings".into()); }
+            let views = &mut views[..count as usize];
+            // SAFETY: the frontend supplies one pair of offsets per amplification.
+            let offsets = unsafe { std::slice::from_raw_parts(values, views.len() * 2) };
+            for (view, pair) in views.iter_mut().zip(offsets.chunks_exact(2)) {
+                *view = VertexAmplificationViewMapping::new(pair[0], pair[1]);
+            }
+            Some(&views[..])
+        };
+        render(encoder)?.set_vertex_amplification_count(count, mappings).map_err(e("vertex amplification"))?;
+        Ok(true)
     })
 }
 #[unsafe(no_mangle)]

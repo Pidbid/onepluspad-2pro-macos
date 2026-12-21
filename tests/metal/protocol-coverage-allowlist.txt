@@ -76,9 +76,6 @@ NBComputePipeline imageblockMemoryLengthForDimensions:
 NBIndirectComputeCommand setImageblockWidth:height:
 NBIndirectComputeCommand setStageInRegion:
 
-[gap: vertex amplification: the runtime has set_vertex_amplification_count (render.rs)]
-NBRenderEncoder setVertexAmplificationCount:viewMappings:
-
 [gap: mesh and object stages: the runtime draws them (render/mesh.rs), the frontend has neither the draws nor their bindings]
 NBBinaryArchive addMeshRenderPipelineFunctionsWithDescriptor:error:
 NBIndirectRenderCommand drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:

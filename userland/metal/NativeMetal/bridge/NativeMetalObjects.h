@@ -271,6 +271,8 @@ size_t nmb_function_constant_name_size(const NmbFunction *, uint32_t at);
 bool nmb_function_constant_at(const NmbFunction *, uint32_t at, char *name, size_t capacity, uint64_t *index, uint64_t *data_type, bool *required);
 int32_t nmb_function_attribute_count(const NmbFunction *);
 size_t nmb_function_attribute_at(const NmbFunction *, uint32_t at, char *name, size_t capacity, uint64_t facts[5]);
+/* NULL or count (viewportArrayIndexOffset, renderTargetArrayIndexOffset) pairs. */
+bool nmb_render_set_vertex_amplification_count(NmbEncoder *, uint64_t count, const uint32_t *values);
 bool nmb_render_set_viewports(NmbEncoder *, const double *values, size_t count);
 bool nmb_render_set_scissors(NmbEncoder *, const uint64_t *values, size_t count);
 void nmb_texture_release(NmbTexture *);
@@ -343,6 +345,7 @@ struct NmbRenderPipelineDescriptor {
     NmbDynamicLibrary *const *vertex_preloaded; uint64_t vertex_preloaded_count;
     NmbDynamicLibrary *const *fragment_preloaded; uint64_t fragment_preloaded_count;
     uint64_t indirect; /* supportIndirectCommandBuffers: an indirect command may name the state */
+    uint64_t max_vertex_amplification_count;
 };
 NmbRenderPipeline *nmb_render_pipeline_new(NmbDevice *, const struct NmbRenderPipelineDescriptor *);
 /* Descriptor binaryArchives and MTLPipelineOption bits. NULL options means defaults.

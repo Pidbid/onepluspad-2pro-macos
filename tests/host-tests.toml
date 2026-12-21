@@ -2403,6 +2403,28 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_command_queue_descriptor.py "
 '''
 
 [[test]]
+name = "metal-vertex-amplification-probe-build"
+paths = ["tests/metal/vertex_amplification_probe.mm"]
+needs = ["METAL_SDK"]
+run = '''
+xcrun clang++ -isysroot "$METAL_SDK" -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal/vertex_amplification_probe.mm -o "$OUT/probe"
+'''
+
+[[test]]
+name = "metal-vertex-amplification"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "tests/metal/submit_frontend.py",
+  "tests/metal/test_vertex_amplification.py",
+  "tests/metal/test_vertex_amplification.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_vertex_amplification.py "$OUT"
+'''
+
+[[test]]
 name = "metal-indirect-argument-layout-bridge"
 paths = [
   "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
