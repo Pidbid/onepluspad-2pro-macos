@@ -1,0 +1,112 @@
+SPDX-License-Identifier: MIT
+Age out idle retired transient BOs after a full sweep interval without
+timestamping individual checkouts. Detach the entire pool on pressure
+or full expiry, and release evictions outside the device lock.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1043,6 +1043,8 @@
+     NSMutableArray<NMV2TransientBO *> *_transientBoPool;
+     uint64_t _transientBoPoolBytes;
+     uint64_t _transientBoPoolEpoch;
++    NSUInteger _transientBoColdCount;
++    BOOL _transientBoSweepScheduled;
+     NSCondition *_ioSurfaceRootCond;
+     NSMutableArray<NMV2IoSurfaceRoot *> *_liveIoSurfaceRoots;
+     NSMutableArray<NMV2HostImportLeaseAnchor *> *_liveHostImportAnchors; // #510 P1 #9/#16: weak anchors to live bytesNoCopy buffers
+@@ -1094,6 +1096,8 @@
+ - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
+ - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
+ - (void)_purgeTransientBoPool;
++- (void)_scheduleTransientBoSweepLocked;
++- (void)_sweepTransientBoPool;
+ - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs;
+ - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots;
+ - (void)_reapPendingDestroyIoSurfaceRoots;
+@@ -1180,6 +1184,7 @@
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr uint64_t kNMV2TransientPoolMaxTotalBytes = 32ULL * 1024ULL * 1024ULL;
++static constexpr int64_t kNMV2TransientSweepNs = 2LL * NSEC_PER_SEC;
+ static constexpr uint64_t kNMV2DataArenaChunkBytes = 256ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DescArenaChunkBytes = 1024ULL * 1024ULL;
+ // Eight ordinary tables or one expanded argument-buffer table.
+@@ -1223,8 +1228,6 @@
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+     _pipelineCache = [[NSMutableDictionary alloc] init];
+     _timedOutRetained = [[NSMutableArray alloc] init];
+-    _transientBoPool = [[NSMutableArray alloc] init];
+-    _transientBoPoolBytes = 0ULL;
+     _transientBoPoolEpoch = 1ULL;
+     _ioSurfaceRootCond = [[NSCondition alloc] init];
+     _liveIoSurfaceRoots = [[NSMutableArray alloc] init];
+@@ -1298,6 +1301,7 @@
+             if (bo && bo->_res.token_id != 0 && bo->_res.cpu_ptr &&
+                 bo->_res.token_kind == kind && bo->_res.size_bytes == alignedBytes) {
+                 [_transientBoPool removeObjectAtIndex:(NSUInteger)i];
++                if ((NSUInteger)i < _transientBoColdCount) --_transientBoColdCount;
+                 if (_transientBoPoolBytes >= bo->_res.size_bytes) {
+                     _transientBoPoolBytes -= bo->_res.size_bytes;
+                 } else {
+@@ -1324,20 +1328,57 @@
+         if (bo->_poolEpoch != _transientBoPoolEpoch) return;
+         if (_transientBoPool.count < kNMV2TransientPoolMaxCount &&
+             _transientBoPoolBytes + bo->_res.size_bytes <= kNMV2TransientPoolMaxTotalBytes) {
++            if (!_transientBoPool) _transientBoPool = [[NSMutableArray alloc] init];
+             [_transientBoPool addObject:bo];
+             _transientBoPoolBytes += bo->_res.size_bytes;
++            if (!_transientBoSweepScheduled) [self _scheduleTransientBoSweepLocked];
+         }
+     }
+ }
+ 
++// One outstanding wakeup per active pool. A purge can leave the wakeup in place:
++// it resets the cold prefix, so the callback cannot evict newly retired BOs.
++- (void)_scheduleTransientBoSweepLocked {
++    if (!_ioSurfaceMaintQueue) return;
++    _transientBoSweepScheduled = YES;
++    __weak NMV2DeviceState *weakSelf = self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kNMV2TransientSweepNs), _ioSurfaceMaintQueue, ^{
++        @autoreleasepool {
++            [weakSelf _sweepTransientBoPool];
++        }
++    });
++}
++
++- (void)_sweepTransientBoPool {
++    __attribute__((objc_precise_lifetime)) NSArray<NMV2TransientBO *> *evicted = nil;
++    @synchronized(self) {
++        _transientBoSweepScheduled = NO;
++        // Recycle appends, and checkout preserves survivor order. Only the prefix
++        // present at the last sweep has been idle for a full interval.
++        if (_transientBoColdCount && _transientBoColdCount == _transientBoPool.count) {
++            evicted = _transientBoPool;
++            _transientBoPool = nil;
++            _transientBoPoolBytes = 0ULL;
++        } else if (_transientBoColdCount) {
++            const NSRange cold = NSMakeRange(0, _transientBoColdCount);
++            evicted = [_transientBoPool subarrayWithRange:cold];
++            [_transientBoPool removeObjectsInRange:cold];
++            for (NMV2TransientBO *bo in evicted) _transientBoPoolBytes -= bo->_res.size_bytes;
++        }
++        _transientBoColdCount = _transientBoPool.count;
++        if (_transientBoColdCount) [self _scheduleTransientBoSweepLocked];
++    }
++    // Resource destruction may enter the backend. Never run it under the pool lock.
++    evicted = nil;
++}
++
+ - (void)_purgeTransientBoPool {
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2TransientBO *> *evicted = nil;
+     @synchronized(self) {
+         _transientBoPoolEpoch += 1ULL;
+-        if (_transientBoPool.count > 0) {
+-            evicted = [_transientBoPool copy];
+-            [_transientBoPool removeAllObjects];
+-        }
++        evicted = _transientBoPool;
++        _transientBoPool = nil;
++        _transientBoColdCount = 0;
+         _transientBoPoolBytes = 0ULL;
+     }
+     // `objc_precise_lifetime` guarantees ARC releases `evicted` strictly AFTER `@synchronized(self)`.
