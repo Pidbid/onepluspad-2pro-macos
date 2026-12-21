@@ -1,0 +1,152 @@
+SPDX-License-Identifier: MIT
+Overlap one direct WindowServer submission with composition using Sm8750Gpu display holds.
+Keep the synchronous path for non-display work, predecessors, dependencies and refusals.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -34,6 +34,7 @@
+ #include "NativeMetalV2FFI.h"
+ #include "Adreno830Stitch.h"
+ #include "Adreno830DescriptorPages.h"
++#include "Adreno830Display.h"
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
+ #include "../../cpp/pm4-a830/include/pm4_a830/descriptors_a830.h"
+@@ -573,6 +574,7 @@
+ @public
+     io_service_t _acceleratorPort;
+     NmV2Device *_dev;
++    adreno830::DisplayHandoff _display;
+     // Pure C IOSurfaceRef handles (guaranteed back-pointer-FREE — NEVER store ObjC objects or
+     // caller blocks here so no retain cycle can ever pin the kernel connection!).
+     std::vector<IOSurfaceRef> _deferredIoSurfaces;
+@@ -592,6 +594,7 @@
+         _acceleratorPort = 0;
+         return nil;
+     }
++    _display.open(port);
+     return self;
+ }
+ - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
+@@ -4445,7 +4448,7 @@
+ - (dispatch_queue_t)completionQueue;
+ - (void)setSubmissionQueue:(dispatch_queue_t)queue;
+ - (dispatch_queue_t)commitQueue;
+-- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
++- (BOOL)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline display:(BOOL)display;
+ - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+ - (void)_drainSubmitWorker;
+ @end
+@@ -4543,6 +4546,7 @@
+     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
+     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
+     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
++    uint64_t _displayTicket; // transferred to the sole submitter with the ready prefix
+     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
+     NSMutableArray *_retainedObjects;
+     NMV2TransientBO *_dataArenaChunk;
+@@ -9060,8 +9064,10 @@
+ }
+ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+-- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+-    if (!cb) return;
++- (BOOL)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline display:(BOOL)display {
++    if (!cb) return NO;
++    BOOL deferred = NO;
++    const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
+     // (and outside `_queueCond` to maintain strict lock hierarchy!).
+     [cb _registerCommittedShadowWritesIfNeeded];
+@@ -9104,6 +9110,22 @@
+                 }
+             }
+             cb->_hasShadowAtCommit = hasShadow;
++            // Only an immediately runnable direct display write can overlap
++            // the next frame. Never hold a swap behind a predecessor, event,
++            // shadow copy, callback or an in-progress submit on this queue.
++            if (display && !onSubmitQ && !tNMV2ActiveSubmitQueue && !_submitExecuting &&
++                !_pendingSubmitCount && _enqueuedOrder.firstObject == cb && commitSt &&
++                !hasShadow && !cb->_waitFlagAtCommit && !cb->_hasSegmentsAtCommit &&
++                !cb->_error && cb->_batch && cb->_hasGpuCommands && !cb->_inRenderPass &&
++                !cb->_scheduledHandlers.count && !cb->_pendingEventSignals.count) {
++                for (const auto &d : cb->_curBatchDirectAccesses) {
++                    if (d.isWrite && (d.range.iosurfaceId || d.range.fallbackSurfPtr)) {
++                        cb->_displayTicket = cb->_backendBox->_display.take();
++                        deferred = cb->_displayTicket != 0;
++                        break;
++                    }
++                }
++            }
+         }
+         cb->_committedFlag = YES;
+         [_inFlightCommitted addObject:cb];
+@@ -9135,8 +9157,7 @@
+     // when no active submitter holds the token, caller is not re-entering `_executeCommitOnSubmitQueue`,
+     // and `cb` reached `_readyToSubmit`. Any CB in the prefix with waits, segments, or shadow work
+     // stays on `_submitQueue` unless the caller is already on `commitQueue` (`_submitQueue`).
+-    const BOOL onSubmitQ = (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self);
+-    if (preferInline && !_submitExecuting &&
++    if (preferInline && !deferred && !_submitExecuting &&
+         tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
+         const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
+         if (idx != NSNotFound) {
+@@ -9211,6 +9232,7 @@
+         [_queueCond broadcast];
+         [_queueCond unlock];
+     }
++    return deferred;
+ }
+ - (void)_drainSubmitWorker {
+     NMV2DeviceState *st = nm_v2_state(_device);
+@@ -10963,6 +10985,14 @@
+         }
+     }
+ 
++    // Sm8750Gpu has recorded the process fence before a successful submit
++    // returns. Abandon refusals instead of binding a previous frame's fence.
++    // This is not GPU retirement: leases and callbacks stay on their old path.
++    if (_displayTicket) {
++        _backendBox->_display.finish(_displayTicket, commitRc == NM_V2_OK && submittedFence != 0);
++        _displayTicket = 0;
++    }
++
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+@@ -11113,7 +11143,7 @@
+ }
+ - (void)commit {
+     if (_queue) {
+-        [_queue _commitBuffer:self preferInline:NO];
++        [_queue _commitBuffer:self preferInline:NO display:NO];
+         return;
+     }
+     [self _registerCommittedShadowWritesIfNeeded];
+@@ -11138,7 +11168,7 @@
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
+     if (_queue) {
+-        [_queue _commitBuffer:self preferInline:YES];
++        if ([_queue _commitBuffer:self preferInline:YES display:adreno830::displayThread()]) return YES;
+     } else {
+         [self commit];
+     }
+@@ -11209,7 +11239,7 @@
+ - (void)waitUntilScheduled {
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+-            [_queue _commitBuffer:self preferInline:YES];
++            [_queue _commitBuffer:self preferInline:YES display:NO];
+         } else {
+             [self commit];
+         }
+@@ -11230,7 +11260,7 @@
+ - (void)waitUntilCompleted {
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+-            [_queue _commitBuffer:self preferInline:YES];
++            [_queue _commitBuffer:self preferInline:YES display:NO];
+         } else {
+             [self commit];
+         }
