@@ -14,6 +14,7 @@ using nm::pm4_a830::A830IbBuilder;
 struct Stream {
     std::map<unsigned, unsigned> regs;
     std::vector<std::vector<uint32_t>> draws;
+    std::vector<std::vector<uint32_t>> geomLoads;
     std::vector<unsigned> events;
     unsigned drains = 0;
     bool clearPending = false;
@@ -31,6 +32,9 @@ struct Stream {
             } else if (cp_type7_opcode(h) == CP_CONTEXT_REG_BUNCH) {
                 assert(!(n & 1));
                 for (unsigned i = 0; i < n; i += 2) regs[w[i]] = w[i + 1];
+            } else if (cp_type7_opcode(h) == CP_LOAD_STATE6_GEOM) {
+                geomLoads.emplace_back(w, w + n);
+                events.push_back(CP_LOAD_STATE6_GEOM);
             } else if (cp_type7_opcode(h) == CP_DRAW_INDX_OFFSET || cp_type7_opcode(h) == CP_DRAW_INDIRECT_MULTI) {
                 assert(!clearPending);
                 draws.emplace_back(w, w + n);
@@ -201,6 +205,145 @@ static void viewportUpdates() {
     s.end();
 }
 
+struct Extended {
+    NmRenderPipelinePayload p;
+    NmRenderPipelineMrtExtPayload m;
+    NmRenderPipelineLinkageExtPayload l;
+    NmRenderPipelineExt2Payload x;
+};
+
+static void driverParams() {
+    Scene s;
+    s.start();
+    Extended full{};
+    full.p = s.p;
+    full.p.vs_constlen_vec4s = full.p.fs_constlen_vec4s = 20;
+    full.m.mrt_count = 1;
+    full.m.fs_depth_regid = full.m.fs_smask_regid = 0xfc;
+    full.m.mrts[0] = {.pixel_format = NM_FMT_BGRA8_UNORM, .color_write_mask = 15};
+    full.x.vs_driver_param_dwords = 3;
+    auto bind = [&](uint32_t slot) {
+        full.x.vs_driver_param_offset_vec4 = slot;
+        assert(s.run(NM_CMD_BIND_RENDER_PIPELINE, &full, sizeof full) == NM_EMIT_OK);
+    };
+    auto direct = [&](uint32_t first, uint32_t base) {
+        const auto pos = s.ib.word_count();
+        assert(s.run(NM_CMD_DRAW_PRIMITIVES, nullptr, 0, {3, (3ull << 32) | first, (uint64_t(base) << 32) | 2}) == NM_EMIT_OK);
+        Stream out(s.ib, pos);
+        assert(out.draws.size() == 1 && out.draws[0][1] == 2 && out.draws[0][2] == 3);
+        return out;
+    };
+    auto upload = [](const Stream &out, uint32_t slot, uint32_t first, uint32_t base) {
+        const auto ctrl = CP_LOAD_STATE6_0_DST_OFF(slot) | CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+            CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) | CP_LOAD_STATE6_0_STATE_BLOCK(SB6_VS_SHADER) | CP_LOAD_STATE6_0_NUM_UNIT(1);
+        const std::vector<uint32_t> expected{ctrl, 0, 0, 0, first, base, 0};
+        assert(out.events == std::vector<unsigned>({CP_LOAD_STATE6_GEOM, CP_DRAW_INDX_OFFSET}));
+        assert(out.geomLoads.size() == 1 && out.geomLoads.front() == expected);
+    };
+    bind(16);
+    const auto initial = direct(0, 0);
+    upload(initial, 16, 0, 0);
+    assert(initial.regs.at(REG_A6XX_VFD_INDEX_OFFSET) == 0 && initial.regs.at(REG_A6XX_VFD_INSTANCE_START_OFFSET) == 0);
+    const auto before = s.ib.word_count();
+    const auto repeat = direct(0, 0);
+    assert(repeat.draws == initial.draws && repeat.packets == 1 && repeat.geomLoads.empty());
+    assert(s.ib.word_count() - before == 4);
+    upload(direct(5, 0), 16, 5, 0);
+    upload(direct(5, 7), 16, 5, 7);
+    const auto indexed = s.ib.word_count();
+    const auto va = s.res[3].gpu_addr.va;
+    assert(s.run(NM_CMD_DRAW_INDEXED_PRIMITIVES, nullptr, 0, {va, 3, (4ull << 32) | 3, (7ull << 32) | 5, 6}, 3) == NM_EMIT_OK);
+    const Stream index(s.ib, indexed);
+    assert(index.geomLoads.empty() && index.draws.size() == 1 && index.draws[0].size() == 7 && index.draws[0][1] == 4);
+
+    // A partial second chunk touches slot 16. The preceding 16 vec4s,
+    // the following slot and the fragment block must not evict it.
+    uint8_t bytes[257]{};
+    assert(s.run(NM_CMD_SET_GRAPHICS_CONSTANTS, bytes, 256, {0, 0}) == NM_EMIT_OK);
+    assert(s.run(NM_CMD_SET_GRAPHICS_CONSTANTS, bytes, 16, {0, 17}) == NM_EMIT_OK);
+    assert(s.run(NM_CMD_SET_GRAPHICS_CONSTANTS, bytes, 16, {4, 16}) == NM_EMIT_OK);
+    assert(direct(5, 7).geomLoads.empty());
+    assert(s.run(NM_CMD_SET_GRAPHICS_CONSTANTS, bytes, sizeof bytes, {0, 0}) == NM_EMIT_OK);
+    upload(direct(5, 7), 16, 5, 7);
+    for (uint32_t slot : {16u, 2u, 16u}) {
+        bind(slot);
+        upload(direct(5, 7), slot, 5, 7);
+    }
+    for (bool withIndex : {false, true}) {
+        const auto pos = s.ib.word_count();
+        if (withIndex)
+            assert(s.run(NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT, nullptr, 0,
+                         {va, s.res[4].gpu_addr.va, 3, (2ull << 32) | 3, 20}) == NM_EMIT_OK);
+        else
+            assert(s.run(NM_CMD_DRAW_PRIMITIVES_INDIRECT, nullptr, 0, {va, (2ull << 32) | 3, 16}, 3) == NM_EMIT_OK);
+        const Stream indirect(s.ib, pos);
+        assert(indirect.draws.size() == 1 && indirect.draws[0][2] == 2);
+        assert((indirect.draws[0][1] & A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF__MASK) == A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(16));
+        const auto restored = direct(5, 7);
+        upload(restored, 16, 5, 7);
+        assert(restored.regs.at(REG_A6XX_VFD_INDEX_OFFSET) == 5 && restored.regs.at(REG_A6XX_VFD_INSTANCE_START_OFFSET) == 7);
+    }
+    s.end();
+}
+
+static void vertexRebind() {
+    Scene s;
+    s.start();
+    s.bind();
+    NmVertexInputPayload v{.binding_count = 1, .attr_count = 2};
+    auto &buffer = v.bindings[0];
+    buffer = {.va = s.res[3].gpu_addr.va, .size_bytes = 256, .stride = 16};
+    v.attrs[0].vertex_format = NM_VTX_FMT_FLOAT2;
+    v.attrs[1] = {.offset = 8, .vertex_format = NM_VTX_FMT_FLOAT2, .dst_regid = 4};
+    auto set = [&] {
+        const auto pos = s.ib.word_count();
+        assert(s.run(NM_CMD_SET_VERTEX_BUFFERS, &v, sizeof v) == NM_EMIT_OK);
+        return Stream(s.ib, pos);
+    };
+    const auto first = set();
+    const auto fetch = REG_A6XX_VFD_FETCH_INSTR_INSTR(0);
+    const auto dest = REG_A6XX_VFD_DEST_CNTL_INSTR(0);
+    const auto addr = REG_A6XX_VFD_VERTEX_BUFFER_BASE(0);
+    assert(first.regs.at(fetch + 2) == (first.regs.at(fetch) | A6XX_VFD_FETCH_INSTR_INSTR_OFFSET(8)));
+    assert(first.regs.at(fetch + 3) == 1 && first.regs.at(dest + 1) == A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 3, .regid = 4).value);
+    s.triangle();
+    buffer.va += 256;
+    const auto moved = set();
+    assert(moved.packets == 1 && moved.regs.at(addr) == uint32_t(buffer.va) && moved.regs.at(addr + 1) == uint32_t(buffer.va >> 32));
+    assert(moved.regs.at(addr + 2) == 256 && moved.regs.at(addr + 3) == 16);
+    buffer.step_function = 1;
+    const auto instanced = set();
+    assert(instanced.regs.at(fetch) == (first.regs.at(fetch) | A6XX_VFD_FETCH_INSTR_INSTR_INSTANCED));
+    assert(instanced.regs.at(fetch + 2) == (first.regs.at(fetch + 2) | A6XX_VFD_FETCH_INSTR_INSTR_INSTANCED));
+    assert(instanced.regs.at(fetch + 3) == 1 && !instanced.regs.count(dest));
+    s.p.vfd_instance_regid = 8;
+    const auto pos = s.ib.word_count();
+    s.bind();
+    const Stream changed(s.ib, pos);
+    assert(changed.regs.at(REG_A8XX_PC_VS_INPUT_CNTL) == PC_VS_INPUT_CNTL(A8XX, .instr_cnt = 2u, .sideband_cnt = 2u).value);
+    assert(changed.regs.at(REG_A6XX_VFD_CNTL_1) ==
+           A6XX_VFD_CNTL_1(.regid4vtx = 0, .regid4inst = 8, .regid4primid = 0xfc, .regid4viewid = 0xfc).value);
+    assert(!set().packets);
+    s.triangle();
+    v.attr_count = 0;
+    assert(set().regs.at(REG_A6XX_VFD_CNTL_0) == 0);
+    v.attr_count = 2;
+    v.attrs[1].dst_regid = 12;
+    const auto restored = set();
+    assert(restored.regs.at(REG_A6XX_VFD_CNTL_0) == first.regs.at(REG_A6XX_VFD_CNTL_0));
+    assert(restored.regs.at(dest + 1) == A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 3, .regid = 12).value);
+    assert(restored.regs.at(fetch + 2) == instanced.regs.at(fetch + 2));
+    s.triangle();
+    s.res[3].gpu_addr.size_bytes = 511;
+    assert(s.run(NM_CMD_SET_VERTEX_BUFFERS, &v, sizeof v) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    s.res[3].gpu_addr.size_bytes = 512;
+    s.end();
+    s.start();
+    s.bind();
+    assert(set().regs.at(addr) == uint32_t(buffer.va));
+    s.end();
+}
+
 static void recycledTables() {
     constexpr size_t small = NM_A830_BINDLESS_TABLE_BYTES;
     constexpr size_t large = NM_A830_BINDLESS_ARGBUF_TABLE_BYTES;
@@ -229,6 +372,8 @@ static void recycledTables() {
 int main() {
     recycledTables();
     viewportUpdates();
+    driverParams();
+    vertexRebind();
     Scene t;
     t.start();
     t.bind();
@@ -417,7 +562,7 @@ int main() {
     b.p.vs_out_count = 2;
     b.p.num_nonpos_var = b.p.pos_loc = 4;
     b.p.vpc_stride = 8;
-    struct Extended { NmRenderPipelinePayload p; NmRenderPipelineMrtExtPayload m; NmRenderPipelineLinkageExtPayload l; NmRenderPipelineExt2Payload x; } full{};
+    Extended full{};
     full.p = b.p;
     full.m.mrt_count = 1;
     full.m.fs_depth_regid = full.m.fs_smask_regid = 0xfc;
@@ -431,7 +576,36 @@ int main() {
     l.vs_out_reg[0] = 0x0f040f00;
     l.vs_vpc_dst[0] = 0x400;
     l.varmask[0] = 15;
-    assert(b.run(42, &full, sizeof full) == NM_EMIT_OK);
+    auto bindLink = [&] {
+        const auto pos = b.ib.word_count();
+        assert(b.run(NM_CMD_BIND_RENDER_PIPELINE, &full, sizeof full) == NM_EMIT_OK);
+        return Stream(b.ib, pos);
+    };
+    const auto disable = VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A8XX, 0).reg;
+    const auto interp = VPC_VARYING_INTERP_MODE_MODE(A8XX, 0).reg;
+    const auto replace = VPC_VARYING_REPLACE_MODE_MODE(A8XX, 0).reg;
+    const auto linked = bindLink();
+    assert(linked.regs.at(disable) == ~15u && linked.regs.at(disable + 3) == UINT32_MAX);
+    assert(linked.regs.at(interp) == 0 && linked.regs.at(replace) == 0);
+    full.p.fs_va += 128;
+    const auto sameLayout = bindLink();
+    assert(sameLayout.regs.at(REG_A6XX_SP_PS_BASE) == uint32_t(full.p.fs_va));
+    assert(!sameLayout.regs.count(disable) && !sameLayout.regs.count(interp) && !sameLayout.regs.count(replace));
+    assert(!sameLayout.regs.count(REG_A6XX_VFD_CNTL_2) && linked.regs.count(REG_A6XX_VFD_CNTL_2));
+    l.varmask[0] = 3;
+    l.vpc_interp_mode[0] = 1;
+    l.vpc_ps_repl_mode[0] = 2;
+    l.primid_loc = 3;
+    const auto relink = bindLink();
+    assert(relink.regs.at(disable) == ~3u && relink.regs.at(interp) == 1 && relink.regs.at(replace) == 2);
+    assert(relink.regs.at(REG_A6XX_VFD_CNTL_6) == A6XX_VFD_CNTL_6_PRIMID4PSEN);
+    full.p.fs_va = b.p.fs_va;
+    l.varmask[0] = 15;
+    l.vpc_interp_mode[0] = l.vpc_ps_repl_mode[0] = 0;
+    l.primid_loc = 255;
+    const auto reset = bindLink();
+    assert(reset.regs.at(disable) == ~15u && reset.regs.at(interp) == 0 && reset.regs.at(replace) == 0);
+    assert(reset.regs.at(REG_A6XX_VFD_CNTL_6) == 0);
     NmDepthStencilPayload ds{.depth_test_enable = 1, .depth_write_enable = 1, .depth_compare_func = 1, .stencil_enable = 1};
     assert(b.run(45, &ds, sizeof ds) == NM_EMIT_OK);
     NmViewportScissorPayload vp{.origin_x = 2, .width = 48, .height = 56, .zfar = 1,

@@ -16,9 +16,12 @@ struct DrawState {
     uint32_t colors = 0, depthFormat = 0;
     bool pipeline = false;
     uint32_t attributes = 0, sideband = 0;
+    uint32_t vertexBuffers[8][4]{}, fetch[16]{}, dest[8]{};
+    uint32_t varyingDisable[4]{}, interp[8]{}, replace[8]{};
     uint32_t cull = 0;
     bool frontCW = false, offset = false, clamp = false, dynamicCull = false;
     bool restartKnown = false, restartEnabled = false, offsetsKnown = false;
+    bool driverParamsKnown = false;
     uint32_t restartIndex = 0, firstVertex = 0, firstInstance = 0;
     uint32_t driverOffset = 0, driverWords = 0;
     uint32_t vsConstants = 0, fsConstants = 0;

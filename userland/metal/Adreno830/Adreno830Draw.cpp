@@ -472,9 +472,24 @@ NmEmitStatus raster(Builder &ib, const DrawState &s) {
     return NM_EMIT_OK;
 }
 
-NmEmitStatus inputCounts(Builder &ib, const DrawState &s) {
-    REG(A6XX_VFD_CNTL_0(.fetch_cnt = s.attributes, .decode_cnt = s.attributes));
-    REG(PC_VS_INPUT_CNTL(A8XX, .instr_cnt = s.attributes, .sideband_cnt = s.sideband));
+// VFD and VPC register banks survive SP_UPDATE_CNTL, which clears queued
+// CP_LOAD_STATE6 loads (a6xx.xml). Only compare initialized, active words.
+template<size_t N>
+NmEmitStatus inputBank(Builder &ib, uint32_t reg, uint32_t (&last)[N], const uint32_t (&words)[N],
+                       bool known, uint32_t count = N) {
+    if (!count || (known && std::equal(words, words + count, last))) return NM_EMIT_OK;
+    EMIT(ib.emit_pkt4(reg, words, count));
+    std::copy_n(words, count, last);
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus inputCounts(Builder &ib, DrawState &s, uint32_t attrs, uint32_t sideband) {
+    if (!s.pipeline || s.attributes != attrs)
+        REG(A6XX_VFD_CNTL_0(.fetch_cnt = attrs, .decode_cnt = attrs));
+    if (!s.pipeline || s.attributes != attrs || s.sideband != sideband)
+        REG(PC_VS_INPUT_CNTL(A8XX, .instr_cnt = attrs, .sideband_cnt = sideband));
+    s.attributes = attrs;
+    s.sideband = sideband;
     return NM_EMIT_OK;
 }
 
@@ -602,8 +617,8 @@ NmEmitStatus fragment(Builder &ib, const NmRenderPipelinePayload &p, const NmRen
     return prefetch(ib, {.ij_write_disable = ij[0] == unused, .end_of_quad = (l.flags & NM_LINK_FLAG_PREFETCH_END_OF_QUAD) != 0});
 }
 
-NmEmitStatus linkage(Builder &ib, const NmRenderPipelinePayload &p, const NmRenderPipelineLinkageExtPayload &l,
-                     const NmRenderPipelineExt2Payload &x) {
+NmEmitStatus linkage(Builder &ib, DrawState &s, const NmRenderPipelinePayload &p,
+                     const NmRenderPipelineLinkageExtPayload &l, const NmRenderPipelineExt2Payload &x) {
     const bool pointSize = p.psize_loc != 255;
     const bool prim = l.primid_loc != 255;
     if (!p.vs_out_count || p.vs_out_count > 32 || p.vpc_stride > 255 || p.vpc_stride < 4 ||
@@ -631,33 +646,39 @@ NmEmitStatus linkage(Builder &ib, const NmRenderPipelinePayload &p, const NmRend
         .primitive_id = prim, .clip_mask = x.clip_mask));
     REG(VPC_PS_CNTL(A8XX, .numnonposvar = p.num_nonpos_var, .primidloc = l.primid_loc,
         .varying = p.num_nonpos_var != 0, .viewidloc = 255u));
+    uint32_t disable[4];
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned count = std::clamp(p.num_nonpos_var, i * 32, (i + 1) * 32) - i * 32;
         const uint32_t mask = l.flags & NM_LINK_FLAG_HAS_VARMASK ? l.varmask[i] : low((1ull << count) - 1);
-        REG(VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A8XX, i, .dword = ~mask));
+        disable[i] = ~mask;
     }
-    EMIT(ib.emit_pkt4(VPC_VARYING_INTERP_MODE_MODE(A8XX, 0).reg, l.vpc_interp_mode, 8));
-    EMIT(ib.emit_pkt4(VPC_VARYING_REPLACE_MODE_MODE(A8XX, 0).reg, l.vpc_ps_repl_mode, 8));
+    EMIT(inputBank(ib, VPC_VARYING_LM_TRANSFER_CNTL_DISABLE(A8XX, 0).reg, s.varyingDisable, disable, s.pipeline));
+    EMIT(inputBank(ib, VPC_VARYING_INTERP_MODE_MODE(A8XX, 0).reg, s.interp, l.vpc_interp_mode, s.pipeline));
+    EMIT(inputBank(ib, VPC_VARYING_REPLACE_MODE_MODE(A8XX, 0).reg, s.replace, l.vpc_ps_repl_mode, s.pipeline));
     REG(A6XX_VFD_CNTL_1(.regid4vtx = p.vfd_vertex_regid, .regid4inst = p.vfd_instance_regid,
         .regid4primid = unused, .regid4viewid = unused));
-    REG(A6XX_VFD_CNTL_2(.regid_hsrelpatchid = unused, .regid_invocationid = unused));
-    REG(A6XX_VFD_CNTL_3(.regid_dsprimid = unused, .regid_dsrelpatchid = unused, .regid_tessx = unused, .regid_tessy = unused));
-    REG(A6XX_VFD_CNTL_4(.regid_dsviewid = unused));
-    REG(A6XX_VFD_CNTL_5(.regid_gsheader = unused, .regid_gsviewid = unused));
+    // No tessellation, geometry shader, multiview or stream-out in this
+    // pass. Primitive ID and the VS system-value registers still vary by PSO.
+    if (!s.pipeline) {
+        REG(A6XX_VFD_CNTL_2(.regid_hsrelpatchid = unused, .regid_invocationid = unused));
+        REG(A6XX_VFD_CNTL_3(.regid_dsprimid = unused, .regid_dsrelpatchid = unused, .regid_tessx = unused, .regid_tessy = unused));
+        REG(A6XX_VFD_CNTL_4(.regid_dsviewid = unused));
+        REG(A6XX_VFD_CNTL_5(.regid_gsheader = unused, .regid_gsviewid = unused));
+        REG(A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1u));
+        REG(VPC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u));
+        REG(PC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u));
+        REG(GRAS_SU_STEREO_CNTL(A8XX, .rendertargetindexincr = false, .viewportindexincr = false));
+        REG(VPC_SO_OVERRIDE(A8XX, .disable = true));
+        REG(GRAS_SU_POINT_MINMAX(A8XX, .min = 0.0625f, .max = 4092.0f));
+        REG(GRAS_SU_POINT_SIZE(A8XX, .gras_su_point_size = 1.0f));
+    }
     REG(A6XX_VFD_CNTL_6(.primid4psen = prim));
-    REG(A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1u));
-    REG(VPC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u));
-    REG(PC_STEREO_RENDERING_CNTL(A8XX, .disablemultipos = true, .views = 1u));
-    REG(GRAS_SU_STEREO_CNTL(A8XX, .rendertargetindexincr = false, .viewportindexincr = false));
-    REG(VPC_SO_OVERRIDE(A8XX, .disable = true));
     REG(VPC_RAST_STREAM_CNTL(A8XX, .discard = (x.ext2_flags & NM_EXT2_FLAG_RASTER_DISCARD) != 0));
     const auto mode = p.fill_mode == 1 ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
     REG(VPC_RAST_CNTL(A8XX, .mode = mode));
     REG(VPC_PS_RAST_CNTL(A8XX, .mode = mode));
     REG(PC_DGEN_RAST_CNTL(A8XX, .mode = mode));
     REG(GRAS_RAST_CNTL(A8XX, .mode = mode));
-    REG(GRAS_SU_POINT_MINMAX(A8XX, .min = 0.0625f, .max = 4092.0f));
-    REG(GRAS_SU_POINT_SIZE(A8XX, .gras_su_point_size = 1.0f));
     return NM_EMIT_OK;
 }
 
@@ -719,11 +740,12 @@ NmEmitStatus pipeline(DrawState &s, Builder &ib, const uint8_t *data, uint32_t s
     s.driverWords = x.vs_driver_param_dwords;
     s.driverOffset = s.driverWords ? x.vs_driver_param_offset_vec4 : 0;
     if (s.driverOffset >= s.vsConstants) return bounds;
-    s.sideband = (p.vfd_vertex_regid != unused) + (p.vfd_instance_regid != unused);
+    const uint32_t sideband = (p.vfd_vertex_regid != unused) + (p.vfd_instance_regid != unused);
     if (!s.dynamicCull) { s.cull = p.cull_mode; s.frontCW = p.front_facing_cw != 0; }
     REG(A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL));
     REG(SP_UPDATE_CNTL(A8XX, .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
         .fs_state = true, .gfx_uav = true));
+    s.driverParamsKnown = false;
     REG(SP_VS_CONST_CONFIG(A8XX, .constlen = s.vsConstants, .enabled = true));
     REG(SP_HS_CONST_CONFIG(A8XX, .enabled = false));
     REG(SP_DS_CONST_CONFIG(A8XX, .enabled = false));
@@ -761,8 +783,8 @@ NmEmitStatus pipeline(DrawState &s, Builder &ib, const uint8_t *data, uint32_t s
     REG(A6XX_SP_PS_PVT_MEM_SIZE(.totalpvtmemsize = x.fs_pvtmem_total_size, .perwavememlayout = fw));
     REG(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = x.fs_pvtmem_total_size));
     REG(SP_PS_VGS_CNTL(A8XX, .dword = 0u));
-    EMIT(inputCounts(ib, s));
-    EMIT(linkage(ib, p, l, x));
+    EMIT(inputCounts(ib, s, s.attributes, sideband));
+    EMIT(linkage(ib, s, p, l, x));
     EMIT(fragment(ib, p, l, m, s));
     EMIT(blend(ib, s, m, x.ext2_flags, l.flags & NM_LINK_FLAG_DUAL_SRC_BLEND));
     EMIT(raster(ib, s));
@@ -803,8 +825,11 @@ NmEmitStatus vertices(DrawState &s, Builder &ib, const NmVertexInputPayload &v, 
         const auto &b = v.bindings[i];
         if (b.step_function > 1 || b.size_bytes > UINT32_MAX || !find(table, b.va, b.size_bytes)) return bounds;
         const uint32_t words[] = {low(b.va), high(b.va), low(b.size_bytes), b.stride};
-        EMIT(ib.emit_pkt4(REG_A6XX_VFD_VERTEX_BUFFER_BASE(i), words, 4));
+        EMIT(inputBank(ib, REG_A6XX_VFD_VERTEX_BUFFER_BASE(i), s.vertexBuffers[i], words, s.vertexBuffers[i][2] != 0));
     }
+    // Turnip tu6_emit_vertex_input / tu6_emit_vfd_dest: fetch and step
+    // form a pair per attribute, destinations occupy a separate bank.
+    uint32_t fetch[16], dest[8];
     for (unsigned i = 0; i < v.attr_count; ++i) {
         const auto &a = v.attrs[i];
         if (!a.vertex_format || a.vertex_format >= std::size(attributes) || a.buffer_index >= v.binding_count || a.offset > 4095) return invalid;
@@ -815,13 +840,16 @@ NmEmitStatus vertices(DrawState &s, Builder &ib, const NmVertexInputPayload &v, 
         const uint32_t reg = a.dst_regid & 255, requested = a.dst_regid >> 8;
         const uint32_t mask = requested ? requested : (1u << f.components) - 1;
         if (mask > 15 || reg + std::bit_width(mask) > unused || a.offset + f.bytes > b.size_bytes) return bounds;
-        REG(A6XX_VFD_FETCH_INSTR_INSTR(i, .idx = a.buffer_index, .offset = a.offset, .instanced = b.step_function != 0,
-            .format = f.hw, .swap = a.vertex_format == NM_VTX_FMT_UCHAR4_NORM_BGRA ? WXYZ : WZYX, .unk30 = true, ._float = !f.integer));
-        REG(A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u));
-        REG(A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = mask, .regid = reg));
+        fetch[2 * i] = low(A6XX_VFD_FETCH_INSTR_INSTR(i, .idx = a.buffer_index, .offset = a.offset,
+            .instanced = b.step_function != 0, .format = f.hw,
+            .swap = a.vertex_format == NM_VTX_FMT_UCHAR4_NORM_BGRA ? WXYZ : WZYX, .unk30 = true, ._float = !f.integer).value);
+        fetch[2 * i + 1] = 1;
+        dest[i] = low(A6XX_VFD_DEST_CNTL_INSTR(i, .writemask = mask, .regid = reg).value);
     }
-    s.attributes = v.attr_count;
-    return inputCounts(ib, s);
+    const bool known = v.attr_count <= s.attributes;
+    EMIT(inputBank(ib, REG_A6XX_VFD_FETCH_INSTR_INSTR(0), s.fetch, fetch, known, 2 * v.attr_count));
+    EMIT(inputBank(ib, REG_A6XX_VFD_DEST_CNTL_INSTR(0), s.dest, dest, known, v.attr_count));
+    return inputCounts(ib, s, v.attr_count, s.sideband);
 }
 
 NmEmitStatus depth(const DrawState &s, Builder &ib, const NmDepthStencilPayload &d) {
@@ -864,13 +892,16 @@ NmEmitStatus constants(Builder &ib, a6xx_state_block block, uint32_t offset, con
     return NM_EMIT_OK;
 }
 
-NmEmitStatus shaderData(const DrawState &s, Builder &ib, const NmCommandRecord &c, const uint8_t *data, Resources refs) {
+NmEmitStatus shaderData(DrawState &s, Builder &ib, const NmCommandRecord &c, const uint8_t *data, Resources refs) {
     const auto *a = c.inline_args;
     if (!s.pipeline || (a[0] != 0 && a[0] != 4)) return invalid;
     const auto block = a[0] ? SB6_FS_SHADER : SB6_VS_SHADER;
     if (c.opcode == NM_CMD_SET_GRAPHICS_CONSTANTS) {
         const uint32_t limit = a[0] ? s.fsConstants : s.vsConstants;
         if (!c.payload_bytes || a[1] >= limit || c.payload_bytes > (limit - a[1]) * 16) return bounds;
+        // Even one byte in the driver vec4 replaces all four lanes.
+        if (block == SB6_VS_SHADER && a[1] <= s.driverOffset && (s.driverOffset - a[1]) * 16 < c.payload_bytes)
+            s.driverParamsKnown = false;
         return constants(ib, block, low(a[1]), data, c.payload_bytes);
     }
     if (c.payload_bytes || a[1] >= 16 || !a[3] || a[3] > 0x7fffu * 16 || refs.size() != 1 ||
@@ -921,18 +952,23 @@ NmEmitStatus geometry(Builder &ib, DrawState &s, const NmCommandRecord &c,
     if (!indirect) {
         const uint32_t first = low(indexed ? a[3] : a[1]);
         const uint32_t base = high(indexed ? a[3] : a[2]);
-        if (!s.offsetsKnown || s.firstVertex != first) {
-            REG(A6XX_VFD_INDEX_OFFSET(.dword = first));
+        const bool vertexChanged = !s.offsetsKnown || s.firstVertex != first;
+        const bool instanceChanged = !s.offsetsKnown || s.firstInstance != base;
+        if (vertexChanged || instanceChanged) {
+            const uint32_t offsets[] = {first, base};
+            if (vertexChanged) EMIT(ib.emit_pkt4(REG_A6XX_VFD_INDEX_OFFSET, offsets, instanceChanged ? 2 : 1));
+            else REG(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base));
             s.firstVertex = first;
-        }
-        if (!s.offsetsKnown || s.firstInstance != base) {
-            REG(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base));
             s.firstInstance = base;
+            s.offsetsKnown = true;
+            s.driverParamsKnown = false;
         }
-        s.offsetsKnown = true;
-        if (s.driverWords) {
+        // Turnip tu6_emit_vs_params: direct and indexed draws both have
+        // draw ID zero. Only the offsets contribute to the driver vec4.
+        if (s.driverWords && !s.driverParamsKnown) {
             const uint32_t params[] = {0, first, base, 0};
             EMIT(constants(ib, SB6_VS_SHADER, s.driverOffset, reinterpret_cast<const uint8_t *>(params), sizeof params));
+            s.driverParamsKnown = true;
         }
         if (!indexed) return ib.emit_draw_direct(prim, high(a[1]), low(a[2]));
         return ib.emit_draw_indexed(prim, a[0], indexSize, maxIndices, high(a[2]), maxIndices);
@@ -947,8 +983,8 @@ NmEmitStatus geometry(Builder &ib, DrawState &s, const NmCommandRecord &c,
     // A new indirect packet starts draw ID at zero. Do not split if the shader
     // consumes draw parameters, or use the reserved 'no params' offset for them.
     if (s.driverWords && (!s.driverOffset || draws > maxFetch / stride)) return unsupported;
-    // CP_DRAW_INDIRECT_MULTI sources both VFD offsets from GPU memory.
-    s.offsetsKnown = false;
+    // CP_DRAW_INDIRECT_MULTI sources both offsets and the driver vec4 from GPU memory.
+    s.offsetsKnown = s.driverParamsKnown = false;
     EMIT(ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0));
     if (!indexed) return ib.emit_draw_indirect(prim, args, draws, low(stride), s.driverOffset);
     const uint32_t init = A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(prim) |
