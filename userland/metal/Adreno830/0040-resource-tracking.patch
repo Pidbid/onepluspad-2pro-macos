@@ -1,0 +1,91 @@
+SPDX-License-Identifier: MIT
+Resolve tracking at the allocation boundary and retain the existing A830 fence barriers.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -5206,6 +5206,17 @@
+     return YES;
+ }
+ 
++// A child can opt out, but cannot restore tracking disabled by its backing allocation.
++static MTLHazardTrackingMode nm_tracking(MTLHazardTrackingMode requested, MTLHazardTrackingMode backing) {
++    return requested == MTLHazardTrackingModeUntracked ? MTLHazardTrackingModeUntracked : backing;
++}
++
++static MTLResourceOptions nm_tracking_options(MTLResourceOptions options, MTLHazardTrackingMode backing) {
++    auto requested = (MTLHazardTrackingMode)((options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
++    return (MTLResourceOptions)((options & ~MTLResourceHazardTrackingModeMask) |
++        (nm_tracking(requested, backing) << MTLResourceHazardTrackingModeShift));
++}
++
+ @implementation NMV2Buffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -5241,9 +5252,11 @@
+ - (MTLStorageMode)storageMode {
+     return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+ }
+-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+-- (MTLResourceOptions)resourceOptions { return _options; }
+-- (MTLResourceOptions)unfilteredResourceOptions { return _options; }
++- (MTLHazardTrackingMode)hazardTrackingMode {
++    return (MTLHazardTrackingMode)((self.resourceOptions & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
++}
++- (MTLResourceOptions)resourceOptions { return nm_tracking_options(_options, MTLHazardTrackingModeTracked); }
++- (MTLResourceOptions)unfilteredResourceOptions { return self.resourceOptions; }
+ - (NSUInteger)protectionOptions { return 0; }
+ - (NSUInteger)resourceIndex { return 0; }
+ - (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }
+@@ -5419,6 +5432,7 @@
+     tex->_parentBuffer = self;
+     tex->_res = viewInfo;
+     tex->_desc = [desc copy];
++    tex->_desc.hazardTrackingMode = self.hazardTrackingMode;
+     tex->_bytesPerRow = bpr;
+     tex->_bytesPerImage = (NSUInteger)sliceStride;
+     // Stage B Run #9: single-layer linear 1D/2D buffer-backed textures (e.g. glyph/mask atlases)
+@@ -5612,12 +5626,13 @@
+         ? MTLStorageModePrivate
+         : MTLStorageModeShared;
+ }
+-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
++- (MTLHazardTrackingMode)hazardTrackingMode {
++    return nm_tracking(_desc.hazardTrackingMode, MTLHazardTrackingModeTracked);
++}
+ - (MTLResourceOptions)resourceOptions {
+-    const MTLStorageMode sm = [self storageMode];
+-    if (sm == MTLStorageModeMemoryless) return MTLResourceStorageModeMemoryless;
+-    if (sm == MTLStorageModePrivate) return MTLResourceStorageModePrivate;
+-    return MTLResourceStorageModeShared;
++    return (MTLResourceOptions)((self.storageMode << MTLResourceStorageModeShift) |
++        (self.cpuCacheMode << MTLResourceCPUCacheModeShift) |
++        (self.hazardTrackingMode << MTLResourceHazardTrackingModeShift));
+ }
+ - (MTLResourceOptions)unfilteredResourceOptions { return [self resourceOptions]; }
+ - (NSUInteger)protectionOptions { return 0; }
+@@ -6626,7 +6641,7 @@
+     buf->_backendBox = _backendBox;
+     buf->_res = info;
+     buf->_length = length;
+-    buf->_options = options;
++    buf->_options = nm_tracking_options(options, self.hazardTrackingMode);
+     buf->_heap = self;
+     buf->_heapOffset = (NSUInteger)off;
+     buf->_heapAllocSize = alignedSize;
+@@ -6726,6 +6741,7 @@
+     tex->_backendBox = _backendBox;
+     tex->_res = info;
+     tex->_desc = [desc copy];
++    tex->_desc.hazardTrackingMode = nm_tracking(desc.hazardTrackingMode, self.hazardTrackingMode);
+     tex->_heap = self;
+     tex->_heapOffset = (NSUInteger)off;
+     tex->_heapAllocSize = totalBytes;
+@@ -17660,6 +17676,8 @@
+     heap->_backendBox = st->_backendBox;
+     heap->_res = info;
+     heap->_desc = [descriptor copy];
++    if (heap->_desc.hazardTrackingMode == MTLHazardTrackingModeDefault)
++        heap->_desc.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+     heap->_freeRanges.push_back({0ULL, info.size_bytes});
+     heap->_usedBytes = 0ULL;
+     return heap;

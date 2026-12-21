@@ -560,6 +560,73 @@ static bool surfaceBench(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary
     return true;
 }
 
+static bool tracking(id<MTLResource> resource, MTLHazardTrackingMode mode)
+{
+    if (resource && resource.hazardTrackingMode == mode &&
+        ((resource.resourceOptions & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift) == mode)
+        return true;
+    NSLog(@"expected tracking %lu, got %lu (options %lx) on %@", (unsigned long)mode,
+          (unsigned long)resource.hazardTrackingMode, (unsigned long)resource.resourceOptions, resource);
+    return false;
+}
+
+static bool fenceTransfer(id<MTLDevice> dev, id<MTLCommandQueue> queue)
+{
+    const auto off = MTLHazardTrackingModeUntracked, on = MTLHazardTrackingModeTracked;
+    auto td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:64 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    auto hd = [MTLHeapDescriptor new];
+    hd.size = 1024 * 1024;
+    hd.storageMode = td.storageMode;
+    for (auto requested : {MTLHazardTrackingModeDefault, on}) {
+        hd.hazardTrackingMode = requested;
+        auto heap = [dev newHeapWithDescriptor:hd];
+        auto expected = requested == on ? on : off;
+        td.hazardTrackingMode = MTLHazardTrackingModeDefault;
+        if (!heap || heap.hazardTrackingMode != expected ||
+            !tracking([heap newTextureWithDescriptor:td], expected) ||
+            !tracking([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate], expected)) return false;
+        td.hazardTrackingMode = off;
+        if (!tracking([heap newTextureWithDescriptor:td], off)) return false;
+    }
+    auto target = [dev newTextureWithDescriptor:td];
+    td.hazardTrackingMode = MTLHazardTrackingModeDefault;
+    auto view = [target newTextureViewWithPixelFormat:td.pixelFormat];
+    auto dst = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    auto fence = [dev newFence];
+    if (!tracking(target, off) || !tracking(view, off) || !tracking(dst, on) || !fence ||
+        !tracking([dev newTextureWithDescriptor:td], on) ||
+        !tracking([dev newBufferWithLength:4096 options:MTLResourceHazardTrackingModeUntracked], off)) return false;
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto color = pass.colorAttachments[0];
+        color.texture = target;
+        color.loadAction = MTLLoadActionClear;
+        color.storeAction = MTLStoreActionStore;
+        color.clearColor = MTLClearColorMake(1-frame, frame, 0, 1);
+        auto cb = [queue commandBuffer];
+        auto render = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!render) return false;
+        [render updateFence:fence afterStages:MTLRenderStageFragment];
+        [render endEncoding];
+        auto blit = [cb blitCommandEncoder];
+        if (!blit) return false;
+        [blit waitForFence:fence];
+        [blit copyFromTexture:view sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                    sourceSize:MTLSizeMake(64,16,1) toBuffer:dst destinationOffset:0
+           destinationBytesPerRow:256 destinationBytesPerImage:0];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || !dst.contents) return false;
+        for (unsigned i = 0; i < 1024; ++i)
+            if (static_cast<const uint32_t *>(dst.contents)[i] != (frame ? 0xff00ff00u : 0xff0000ffu)) return false;
+    }
+    return true;
+}
+
 static bool render(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib, bool direct)
 {
     auto pipeline = trianglePipeline(dev, lib, MTLPixelFormatRGBA8Unorm);
@@ -595,7 +662,7 @@ static bool render(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib,
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|no-copy|system-no-copy|blit|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
+        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|no-copy|system-no-copy|blit|fence|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
         NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
         const bool systemGraph = !std::strcmp(argv[1], "system-graph");
         const bool graph = systemGraph || !std::strcmp(argv[1], "graph");
@@ -627,6 +694,8 @@ int main(int argc, char **argv)
             ok = tensorDevice(dev) && (!graph || graphAddition(dev, queue));
         } else if (systemImport || !std::strcmp(argv[1], "no-copy")) {
             ok = noCopy(dev, queue) && clientStorage(dev);
+        } else if (!std::strcmp(argv[1], "fence")) {
+            ok = fenceTransfer(dev, queue);
         } else if (!std::strcmp(argv[1], "blit")) {
             ok = transfer(dev, queue) && bulkTransfer(dev, queue);
         } else {

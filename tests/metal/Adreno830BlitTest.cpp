@@ -147,6 +147,14 @@ void testTexture() {
     v[0] = a; v[1] = b; v[2] = pair(64, 32); v[3] = pair(320, 256); v[4] = pair(80 | (80 << 16), 1 << 16);
     auto run = [&] { ib.clear(); return adreno830::blit(ib, c, nullptr, r, 2); };
     assert(run() == NM_EMIT_OK);
+    NmResourceDescriptor aliases[] = {r[0], r[1], r[1]};
+    aliases[2].token.kind = NM_RES_TEXTURE_VIEW;
+    aliases[2].token.id = 42;
+    IB copy;
+    assert(adreno830::blit(copy, c, nullptr, aliases, 3) == NM_EMIT_OK && copy.words() == ib.words());
+    aliases[2].visibility.capability_flags |= NM_VIS_EXTERNAL_SHARED;
+    copy.clear();
+    assert(adreno830::blit(copy, c, nullptr, aliases, 3) == NM_EMIT_ERR_INVALID_ARGUMENT && !copy.word_count());
     Stream toFlags(ib);
     const auto &d = toFlags.launches.at(0);
     assert(d.at(0xb2c0) == 0x500430 && d.at(0xb2c4) == (320 << 3));
@@ -194,6 +202,20 @@ void testRegion() {
     assert(u.at(0x8505) == 0x90007 && u.at(0x8506) == 0xb000b && u.at(0x8502) == 4 << 8);
     c.opcode = 23;
     assert(run() == NM_EMIT_OK);
+    NmResourceDescriptor aliases[] = {r[1], r[0], r[1]};
+    aliases[0].token.kind = NM_RES_TEXTURE_VIEW;
+    aliases[0].token.id = 42;
+    IB copy;
+    auto aliasCopy = [&] {
+        copy.clear();
+        return adreno830::blit(copy, c, reinterpret_cast<const uint8_t *>(&p), aliases, 3);
+    };
+    assert(aliasCopy() == NM_EMIT_OK && copy.words() == ib.words());
+    aliases[0].stride_bytes += 64;
+    assert(aliasCopy() == NM_EMIT_ERR_INVALID_ARGUMENT && !copy.word_count());
+    aliases[0].stride_bytes -= 64;
+    ++aliases[0].gpu_addr.address_space_generation;
+    assert(aliasCopy() == NM_EMIT_ERR_INVALID_ARGUMENT && !copy.word_count());
     Stream download(ib);
     const auto &d = download.launches.at(0);
     assert(d.at(0x8501) == 7 << 8 && d.at(0x8503) == 9 << 8 && d.at(0x8506) == 0x20004);

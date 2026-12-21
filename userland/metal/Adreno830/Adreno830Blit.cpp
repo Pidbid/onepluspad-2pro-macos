@@ -311,6 +311,22 @@ NmEmitStatus buffers(IB &ib, const NmCommandRecord &cmd, const Resource *res, ui
     return NM_EMIT_OK;
 }
 
+// A pass can write a texture and read it back through a distinct view token.
+// The PM4 transfer is identical only if the entire address, visibility and
+// geometry contract agrees. Keep both leases and reject ambiguous matches.
+bool sameSurface(const Resource &a, const Resource &b) {
+    return (a.token.kind == NM_RES_TEXTURE_VIEW || b.token.kind == NM_RES_TEXTURE_VIEW) &&
+           a.gpu_addr.va == b.gpu_addr.va && a.gpu_addr.size_bytes == b.gpu_addr.size_bytes &&
+           a.gpu_addr.address_space_generation == b.gpu_addr.address_space_generation &&
+           a.gpu_addr.flags == b.gpu_addr.flags && a.gpu_addr.align_bytes == b.gpu_addr.align_bytes &&
+           a.width == b.width && a.height == b.height && a.stride_bytes == b.stride_bytes &&
+           a.layout == b.layout && a.pixel_format == b.pixel_format &&
+           a.visibility.coherency_mode == b.visibility.coherency_mode &&
+           a.visibility.cpu_access_mask == b.visibility.cpu_access_mask &&
+           a.visibility.gpu_access_mask == b.visibility.gpu_access_mask &&
+           a.visibility.capability_flags == b.visibility.capability_flags;
+}
+
 NmEmitStatus textureCopy(IB &ib, const NmCommandRecord &cmd, const Resource *res, uint32_t count) {
     const auto &a = cmd.inline_args;
     const uint32_t w = lo(a[2]), h = hi(a[2]);
@@ -322,8 +338,8 @@ NmEmitStatus textureCopy(IB &ib, const NmCommandRecord &cmd, const Resource *res
         for (unsigned k = 0; k < 2; ++k) {
             if (r.gpu_addr.va != a[k] || r.stride_bytes != uint32_t(a[3] >> (32 * k)) ||
                 r.pixel_format != uint16_t(a[4] >> (16 * k)) || r.layout != uint16_t(a[4] >> (32 + 16 * k))) continue;
-            if (pair[k]) return invalid;
-            pair[k] = &r;
+            if (pair[k] && !sameSurface(*pair[k], r)) return invalid;
+            if (!pair[k] || r.token.kind != NM_RES_TEXTURE_VIEW) pair[k] = &r;
         }
     }
     if (!pair[0] || !pair[1]) return invalid;
@@ -362,8 +378,8 @@ NmEmitStatus region(IB &ib, const NmBufferTextureCopyPayload &p, bool upload,
         if (isTexture(r) && r.layout == p.tex_layout && r.pixel_format == p.pixel_format &&
             contains(r, p.tex_va, p.tex_size_bytes, upload ? writeAccess : readAccess) &&
             r.gpu_addr.size_bytes - (p.tex_va - r.gpu_addr.va) == p.tex_size_bytes) {
-            if (texture) return invalid;
-            texture = &r;
+            if (texture && !sameSurface(*texture, r)) return invalid;
+            if (!texture || r.token.kind != NM_RES_TEXTURE_VIEW) texture = &r;
         }
     }
     if (!texture || !buffer) return bounds;
