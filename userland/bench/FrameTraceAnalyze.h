@@ -35,6 +35,7 @@ typedef struct ErhaiTraceSummary {
     ErhaiDist submit_to_program_ms;
     ErhaiDist gpu_render_ms;
     ErhaiDist gpu_prior_overlap_ms;
+    ErhaiDist gpu_same_pid_queue_field_overlap_gap_ms;
     ErhaiDist gpu_final_tail_ms;
     ErhaiDist fence_wait_ms;
     ErhaiDist fence_to_flip_ms;
@@ -196,7 +197,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     out->long_frame_threshold_ms = (2000.0 / refresh_hz);
 
-    ErhaiVec v_prior = {0}, v_tail = {0};
+    ErhaiVec v_prior = {0}, v_tail = {0}, v_gap = {0};
     ErhaiVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
     ErhaiVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
 
@@ -218,9 +219,8 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     if (out->gpu_freq_samples) out->gpu_avg_busy_permille /= (double)out->gpu_freq_samples;
 
     // Build compact tables of GPU submits and retires for fence matching.
-    typedef struct { uint32_t fence; uint64_t t; } GpuSub;
     typedef struct { uint32_t done, prev; uint64_t t; } GpuRet;
-    GpuSub *subs = n_sub ? (GpuSub *)malloc(n_sub * sizeof(GpuSub)) : NULL;
+    const ErhaiTraceEntry **subs = n_sub ? (const ErhaiTraceEntry **)malloc(n_sub * sizeof(*subs)) : NULL;
     GpuRet *rets = n_ret ? (GpuRet *)malloc(n_ret * sizeof(GpuRet)) : NULL;
     if ((n_sub && !subs) || (n_ret && !rets)) {
         free(subs); free(rets);
@@ -229,7 +229,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     }
     size_t si = 0, ri = 0;
     for (size_t i = 0; i < n_gpu; ++i) {
-        if (gpu[i].kind == kErhaiTraceGpuSubmit) { subs[si].fence = gpu[i].a; subs[si].t = gpu[i].t; ++si; }
+        if (gpu[i].kind == kErhaiTraceGpuSubmit) subs[si++] = &gpu[i];
         else if (gpu[i].kind == kErhaiTraceGpuRetire) {
             rets[ri].done = gpu[i].a; rets[ri].prev = gpu[i].b; rets[ri].t = gpu[i].t; ++ri;
         }
@@ -322,16 +322,11 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                         erhaiVecPush(&v_s2s, erhaiTicksToMs(e->t - c->submit_t, numer, denom));
                     if (c->fence != 0 && n_sub && n_ret) {
                         // Match GPU submit for c->fence (latest submit <= shown time) and earliest retire covering it.
-                        uint64_t gsub_t = 0;
-                        int found_sub = 0;
-                        for (size_t s = n_sub; s > 0; --s) {
-                            if (subs[s - 1].fence == c->fence && subs[s - 1].t <= e->t) {
-                                gsub_t = subs[s - 1].t;
-                                found_sub = 1;
-                                break;
-                            }
-                        }
-                        if (found_sub) {
+                        size_t s = n_sub;
+                        while (s && (subs[s - 1]->a != c->fence || subs[s - 1]->t > e->t)) --s;
+                        if (s) {
+                            const ErhaiTraceEntry *last = subs[s - 1];
+                            uint64_t gsub_t = last->t;
                             for (size_t r = 0; r < n_ret; ++r) {
                                 const GpuRet *ret = &rets[r];
                                 // A830Fence::queuePass reports (prev, done], excluding recovery skips.
@@ -347,6 +342,12 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                                     uint64_t split = prior > gsub_t ? prior : gsub_t;
                                     erhaiVecPush(&v_prior, erhaiTicksToMs(split - gsub_t, numer, denom));
                                     erhaiVecPush(&v_tail, erhaiTicksToMs(ret->t - split, numer, denom));
+                                    if (prior > gsub_t && s >= 2) {
+                                        const ErhaiTraceEntry *prev = subs[s - 2];
+                                        // PID and queue are recorded fields, not unique logical queue identities.
+                                        if (prev->a == ret->prev && prev->t <= gsub_t && prev->b == last->b && prev->c == last->c)
+                                            erhaiVecPush(&v_gap, erhaiTicksToMs(gsub_t - prev->t, numer, denom));
+                                    }
                                 }
                                 break;
                             }
@@ -367,6 +368,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     erhaiComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
     erhaiComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
     erhaiComputeDist(v_prior.data, v_prior.len, &out->gpu_prior_overlap_ms);
+    erhaiComputeDist(v_gap.data, v_gap.len, &out->gpu_same_pid_queue_field_overlap_gap_ms);
     erhaiComputeDist(v_tail.data, v_tail.len, &out->gpu_final_tail_ms);
     erhaiComputeDist(v_fwait.data, v_fwait.len, &out->fence_wait_ms);
     erhaiComputeDist(v_f2f.data, v_f2f.len, &out->fence_to_flip_ms);
@@ -378,6 +380,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
 
     free(subs); free(rets);
     erhaiVecFree(&v_prior); erhaiVecFree(&v_tail);
+    erhaiVecFree(&v_gap);
     erhaiVecFree(&v_frame); erhaiVecFree(&v_s2p); erhaiVecFree(&v_gpu); erhaiVecFree(&v_fwait);
     erhaiVecFree(&v_f2f); erhaiVecFree(&v_flip); erhaiVecFree(&v_latch_us);
     erhaiVecFree(&v_p2s); erhaiVecFree(&v_s2s); erhaiVecFree(&v_gfreq);
@@ -408,6 +411,7 @@ static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary 
     erhaiPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
     erhaiPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
     erhaiPrintDistJson(fp, "gpu_prior_overlap_ms", &s->gpu_prior_overlap_ms, 1);
+    erhaiPrintDistJson(fp, "gpu_same_pid_queue_field_overlap_gap_ms", &s->gpu_same_pid_queue_field_overlap_gap_ms, 1);
     erhaiPrintDistJson(fp, "gpu_final_tail_ms", &s->gpu_final_tail_ms, 1);
     erhaiPrintDistJson(fp, "fence_wait_ms", &s->fence_wait_ms, 1);
     erhaiPrintDistJson(fp, "fence_to_flip_ms", &s->fence_to_flip_ms, 1);

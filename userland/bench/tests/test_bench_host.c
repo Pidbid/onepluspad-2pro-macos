@@ -222,11 +222,32 @@ static void test_display_fence_intervals(void) {
     assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 4, 0.001));
     assert(s.gpu_final_tail_ms.n == 1 && approx(s.gpu_final_tail_ms.mean, 3, 0.001));
 
+    assert(s.gpu_same_pid_queue_field_overlap_gap_ms.n == 1);
+    assert(approx(s.gpu_same_pid_queue_field_overlap_gap_ms.mean, 1, 0.001));
+    /* The retirement split survives missing history or a different submitter; the gap must not. */
+    assert(erhaiTraceAnalyzeEntries(gpu + 1, 3, 1, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(s.gpu_prior_overlap_ms.n == 1 && !s.gpu_same_pid_queue_field_overlap_gap_ms.n);
+    ErhaiTraceEntry other[] = {gpu[0], gpu[1], gpu[2], gpu[3]};
+    other[0].b = 43;
+    assert(erhaiTraceAnalyzeEntries(other, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(!s.gpu_same_pid_queue_field_overlap_gap_ms.n);
+    other[0].b = 42;
+    other[0].c = 1;
+    assert(erhaiTraceAnalyzeEntries(other, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(!s.gpu_same_pid_queue_field_overlap_gap_ms.n);
+    other[0].c = 0;
+    other[0].a = UINT32_MAX - 1;
+    assert(erhaiTraceAnalyzeEntries(other, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(!s.gpu_same_pid_queue_field_overlap_gap_ms.n);
+
     /* Deferred fence, then the same interval with the predecessor already retired. */
     disp[0].b = 0;
     assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
     assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 4, 0.001));
     gpu[1].t = ms_to_ticks(7);
+    ErhaiTraceEntry complete[] = {gpu[0], gpu[2], gpu[1], gpu[3]};
+    assert(erhaiTraceAnalyzeEntries(complete, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(!s.gpu_same_pid_queue_field_overlap_gap_ms.n);
     ErhaiTraceEntry idle[] = {gpu[2], gpu[1], gpu[3]};
     assert(erhaiTraceAnalyzeEntries(idle, 3, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
     assert(s.gpu_prior_overlap_ms.n == 1 && s.gpu_prior_overlap_ms.mean == 0);
@@ -237,6 +258,7 @@ static void test_display_fence_intervals(void) {
     gpu[1].t = ms_to_ticks(2);
     gpu[3].a = 2;
     assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
+    assert(!s.gpu_same_pid_queue_field_overlap_gap_ms.n);
     assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
 
     /* Recovery skipped fence 1. The next retirement covers only (1, 2]. */
