@@ -1,0 +1,153 @@
+SPDX-License-Identifier: MIT
+Avoid rebuilding command buffers when no GMEM fusion is legal.
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -5064,8 +5064,12 @@
+         return 0;
+     }
+ 
+-    let orig = core::mem::take(ops);
+-    let mut out: Vec<PlannedOp> = Vec::with_capacity(orig.len());
++    // Multiple passes are common; actual fusion is not. Keep the input intact
++    // until a seam passes all hazard, attachment and IB budget checks.
++    use std::borrow::Cow;
++    let orig = ops.as_slice();
++    let mut out = Vec::new();
++    let mut unchanged = 0;
+     let mut fused_count = 0u64;
+     let mut idx = 0usize;
+ 
+@@ -5077,7 +5081,6 @@
+             array_len: arr1,
+         } = orig[idx]
+         else {
+-            out.push(orig[idx].clone());
+             idx += 1;
+             continue;
+         };
+@@ -5091,10 +5094,15 @@
+             end1 += 1;
+         }
+         if end1 >= orig.len() {
+-            out.extend_from_slice(&orig[idx..]);
+             break;
+         }
+ 
++        if !matches!(orig.get(end1 + 1), Some(PlannedOp::BeginPass { desc: Some(_), .. }))
++            || end1 - idx - 1 + 5 > MAX_FUSED_PASS_OPS
++        {
++            idx = end1 + 1;
++            continue;
++        }
+         let fb1 = pass_has_self_feedback.get(&pid1).copied().unwrap_or(false);
+         let p1_body = &orig[(idx + 1)..end1];
+         let p1_has_sync = pass_has_sync_or_non_render_op(p1_body);
+@@ -5108,14 +5116,13 @@
+             || eval_gmem_eligible_for_fusion(d1, registry, allow_gmem_batch, allow_ubwc_batch, fb1)
+                 .is_none()
+         {
+-            out.extend_from_slice(&orig[idx..=end1]);
+             idx = end1 + 1;
+             continue;
+         }
+ 
+-        let mut merged_desc = d1.clone();
++        let mut merged_desc = Cow::Borrowed(d1);
+         let mut merged_unspl = unspl1;
+-        let mut merged_body: Vec<PlannedOp> = p1_body.to_vec();
++        let mut merged_body = Cow::Borrowed(p1_body);
+         let mut merged_draws = merged_body.iter().filter(|o| is_draw_op(o)).count();
+         let mut fused_pass_ids: Vec<u32> = vec![pid1];
+         let mut cur_end = end1;
+@@ -5233,6 +5240,7 @@
+             // FsPrefetch state ever leaks from P1 into P2!
+             let w = next_merged.render_width;
+             let h = next_merged.render_height;
++            let merged_body = merged_body.to_mut();
+             merged_body.push(PlannedOp::SetDepthStencilState {
+                 ds: DepthStencilState::default(),
+             });
+@@ -5269,7 +5277,7 @@
+                 payload: NmFsPrefetchPayload::default(),
+             });
+             merged_body.extend_from_slice(p2_body);
+-            merged_desc = next_merged;
++            merged_desc = Cow::Owned(next_merged);
+             merged_unspl = merged_unspl || unspl2;
+             merged_draws += p2_draws;
+             fused_pass_ids = cand_pass_ids;
+@@ -5282,18 +5290,28 @@
+             }
+         }
+ 
+-        out.push(PlannedOp::BeginPass {
+-            pass_id: pid1,
+-            unsplittable: merged_unspl,
+-            desc: Some(merged_desc),
+-            array_len: arr1,
+-        });
+-        out.extend(merged_body);
+-        out.push(PlannedOp::EndPass { pass_id: pid1 });
++        if cur_end != end1 {
++            if out.is_empty() {
++                out.reserve(orig.len());
++            }
++            out.extend_from_slice(&orig[unchanged..idx]);
++            out.push(PlannedOp::BeginPass {
++                pass_id: pid1,
++                unsplittable: merged_unspl,
++                desc: Some(merged_desc.into_owned()),
++                array_len: arr1,
++            });
++            out.extend(merged_body.into_owned());
++            out.push(PlannedOp::EndPass { pass_id: pid1 });
++            unchanged = cur_end + 1;
++        }
+         idx = cur_end + 1;
+     }
+ 
+-    *ops = out;
++    if fused_count != 0 {
++        out.extend_from_slice(&orig[unchanged..]);
++        *ops = out;
++    }
+     fused_count
+ }
+ 
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -2443,6 +2443,33 @@
+             assert!(count_opcodes(&frozen.batch_bytes, CommandOpcode::SetDepthStencilState) >= 3);
+         }
+ 
++        // Unmerged prefix, middle and suffix surround two legal fusion seams.
++        // Each draw must survive exactly once, in order, under its original clear.
++        {
++            use LoadAction::{Clear, Load};
++            let mut plan = CommandPlan::new(2100, BackendKind::XnuAdreno, 0, flags_all);
++            for (i, load) in [Clear, Clear, Load, Clear, Clear, Load, Clear].into_iter().enumerate() {
++                plan.begin_render_pass_with_desc(make_rp(load, StoreAction::Store, 1024, 768), true).unwrap();
++                plan.bind_render_pipeline(pso).unwrap();
++                plan.draw_primitives(PrimitiveType::TriangleList, i as u32 * 3, 3, 1, 0).unwrap();
++                plan.end_render_pass().unwrap();
++            }
++            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
++            let bytes = &frozen.batch_bytes;
++            let hdr = validate_command_batch(bytes, 11).unwrap();
++            let offset = hdr.commands_offset as usize;
++            let mut draws = Vec::new();
++            for chunk in bytes[offset..].chunks_exact(core::mem::size_of::<NmCommandRecord>())
++                .take(hdr.command_count as usize)
++            {
++                let cmd: NmCommandRecord = unsafe { core::ptr::read_unaligned(chunk.as_ptr().cast()) };
++                if cmd.opcode == CommandOpcode::DrawPrimitives as u16 {
++                    draws.push((cmd.pass_id, cmd.inline_args[1] as u32));
++                }
++            }
++            assert_eq!(draws, [(1, 0), (2, 3), (2, 6), (4, 9), (5, 12), (5, 15), (7, 18)]);
++        }
++
+         // 2. Positive: MSAA 4x P1(Clear,Store) -> P2(Load,MultisampleResolve) fuses & preserves resolve!
+         {
+             let mut pso4 = pso;

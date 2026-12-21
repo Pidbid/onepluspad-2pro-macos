@@ -1,0 +1,357 @@
+SPDX-License-Identifier: MIT
+Size freeze storage from leases and post-fusion ops. Reuse resource indices
+across commands and prepare caches from the validated resource table.
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -1462,12 +1462,10 @@
+         self.committed = true;
+ 
+         let as_gen = registry.address_space_generation();
+-        let mut resources: Vec<NmResourceDescriptor> = Vec::new();
++        let mut resources = Vec::with_capacity(self.explicit_leases.len());
+         // C1-P0.4: Key by (token.id, token.generation) so stale-generation tokens never alias live BOs.
+         let mut res_index_by_id: BTreeMap<(u64, u32), u32> = BTreeMap::new();
+         let mut cache_actions: Vec<CacheAction> = Vec::new();
+-        let mut pending_cache_prep: Vec<(NmResourceDescriptor, u32)> = Vec::new();
+-        let mut commands: Vec<NmCommandRecord> = Vec::new();
+         let mut relocs: Vec<NmRelocEntry> = Vec::new();
+         let mut fences: Vec<NmFenceDependency> = Vec::new();
+         let mut payload: Vec<u8> = Vec::new();
+@@ -1486,12 +1484,9 @@
+             {
+                 return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+             }
+-            if !res_index_by_id.contains_key(&(tok.id, tok.generation)) {
+-                let idx = resources.len() as u32;
+-                resources.push(managed.descriptor);
+-                res_index_by_id.insert((tok.id, tok.generation), idx);
+-            }
+-            pending_cache_prep.push((managed.descriptor, access));
++            // ResourceLeaseSet is already unique by (id, generation).
++            res_index_by_id.insert((tok.id, tok.generation), resources.len() as u32);
++            resources.push(managed.descriptor);
+         }
+ 
+         let mut cur_pass_id = 0u32;
+@@ -1704,7 +1699,13 @@
+             Ok(())
+         };
+ 
++        // One record per post-fusion op, plus any barriers discovered below.
++        let mut commands = Vec::with_capacity(self.ops.len());
++        // Hazards can move the command index. Keep only resource indices until
++        // all barriers for this op have been emitted, reusing storage within this batch.
++        let mut reloc_indices: Vec<u32> = Vec::new();
+         for op in self.ops {
++            reloc_indices.clear();
+             let base_flags = if cur_pass_unsplittable {
+                 command_flags::IN_UNSPLITTABLE_PASS
+             } else {
+@@ -1722,7 +1723,6 @@
+                     cur_pass_unsplittable = unsplittable;
+                     let mut pay_off = 0u32;
+                     let mut pay_len = 0u32;
+-                    let mut att_relocs: Vec<(u32, u64)> = Vec::new();
+                     if let Some(rp) = desc {
+                         let mut pl = NmRenderPassBeginPayload {
+                             color_count: rp.color_attachments.len() as u32,
+@@ -1827,7 +1827,7 @@
+                                     sample_count: 1,
+                                     flags: 0,
+                                 });
+-                                att_relocs.push((res_idx, res_desc.gpu_addr.va));
++                                reloc_indices.push(res_idx);
+                             }
+                             // C1-P0.2: Tiled6_3 color attachments must use Tiled63Layout.layer_size!
+                             let color_array_pitch = if rdesc.layout
+@@ -1854,7 +1854,7 @@
+                                 sample_count: samples,
+                                 flags: att_flags,
+                             };
+-                            att_relocs.push((ridx, rdesc.gpu_addr.va));
++                            reloc_indices.push(ridx);
+                         }
+                         if let Some(ds) = rp.depth_stencil_attachment {
+                             if ds.resolve_texture.is_some()
+@@ -1938,7 +1938,7 @@
+                                 sample_count: samples,
+                                 flags: rp.stencil_flags,
+                             };
+-                            att_relocs.push((ridx, rdesc.gpu_addr.va));
++                            reloc_indices.push(ridx);
+                         }
+                         // Layer 2/5/7 GMEM policy: validate Multi-MRT (1..=8), backend approval,
+                         // 16x4 fast-resolve padding safety, optional per-MRT MSAA resolve targets
+@@ -2223,12 +2223,12 @@
+                         inline_args: [u64::from(pass_id), u64::from(unsplittable),
+                                       u64::from(pass_has_self_feedback.get(&pass_id).copied().unwrap_or(false)), 0, 0],
+                     });
+-                    for (ridx, va) in att_relocs {
++                    for &ridx in &reloc_indices {
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+                             resource_index: ridx,
+                             offset_in_resource: 0,
+-                            expected_va: va,
++                            expected_va: resources[ridx as usize].gpu_addr.va,
+                             access_flags: ACCESS_READ | ACCESS_WRITE,
+                             reserved: 0,
+                         });
+@@ -2259,12 +2259,10 @@
+                     if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
+-                    let mut ext2_relocs: Vec<(u32, u64)> = Vec::new();
+                     for tok in ext2_bos {
+                         if tok.id != 0 {
+                             let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+-                            let rva = resources[ridx as usize].gpu_addr.va;
+-                            ext2_relocs.push((ridx, rva));
++                            reloc_indices.push(ridx);
+                         }
+                     }
+                     let mut pl = pso.to_payload(vs_va, fs_va);
+@@ -2369,12 +2367,12 @@
+                         access_flags: ACCESS_EXEC,
+                         reserved: 0,
+                     });
+-                    for (ridx, rva) in ext2_relocs {
++                    for &ridx in &reloc_indices {
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+                             resource_index: ridx,
+                             offset_in_resource: 0,
+-                            expected_va: rva,
++                            expected_va: resources[ridx as usize].gpu_addr.va,
+                             access_flags: ACCESS_READ | ACCESS_WRITE,
+                             reserved: 0,
+                         });
+@@ -2452,7 +2450,7 @@
+                         reserved1: 0,
+                         ..NmVertexInputPayload::default()
+                     };
+-                    let mut vb_relocs: Vec<(u32, u64, u64)> = Vec::new();
++                    reloc_indices.reserve(bindings.len());
+                     for (i, b) in bindings.iter().enumerate() {
+                         let ridx = ensure_res(b.buffer, &mut resources, &mut res_index_by_id)?;
+                         let rdesc = resources[ridx as usize];
+@@ -2487,7 +2485,7 @@
+                             stride: b.stride,
+                             step_function: u32::from(b.per_instance),
+                         };
+-                        vb_relocs.push((ridx, b.offset, va));
++                        reloc_indices.push(ridx);
+                     }
+                     for (i, a) in attrs.iter().enumerate() {
+                         pl.attrs[i] = NmVertexAttributeDesc {
+@@ -2519,12 +2517,12 @@
+                         payload_bytes: raw.len() as u32,
+                         inline_args: [bindings.len() as u64, attrs.len() as u64, 0, 0, 0],
+                     });
+-                    for (ridx, off, va) in vb_relocs {
++                    for (i, &ridx) in reloc_indices.iter().enumerate() {
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+                             resource_index: ridx,
+-                            offset_in_resource: off,
+-                            expected_va: va,
++                            offset_in_resource: bindings[i].offset,
++                            expected_va: pl.bindings[i].va,
+                             access_flags: ACCESS_READ,
+                             reserved: 0,
+                         });
+@@ -2657,10 +2655,11 @@
+                         stage_mask::VERTEX | stage_mask::FRAGMENT,
+                         ACCESS_READ,
+                     );
+-                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
++                    reloc_indices.reserve(referenced_resources.len());
++                    relocs.reserve(1 + referenced_resources.len());
+                     for &(tok, access) in &referenced_resources {
+                         let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+-                        ref_indices.push((idx, access));
++                        reloc_indices.push(idx);
+                         emit_barrier_if_needed(
+                             &mut hazards,
+                             &mut commands,
+@@ -2690,7 +2689,7 @@
+                         access_flags: ACCESS_READ,
+                         reserved: 0,
+                     });
+-                    for (idx, access) in ref_indices {
++                    for (&idx, (_, access)) in reloc_indices.iter().zip(referenced_resources) {
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+                             resource_index: idx,
+@@ -2737,10 +2736,11 @@
+                         stage_mask::COMPUTE,
+                         ACCESS_READ,
+                     );
+-                    let mut ref_indices: Vec<(u32, u32)> = Vec::with_capacity(referenced_resources.len());
++                    reloc_indices.reserve(referenced_resources.len());
++                    relocs.reserve(1 + referenced_resources.len());
+                     for &(tok, access) in &referenced_resources {
+                         let idx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+-                        ref_indices.push((idx, access));
++                        reloc_indices.push(idx);
+                         emit_barrier_if_needed(
+                             &mut hazards,
+                             &mut commands,
+@@ -2770,7 +2770,7 @@
+                         access_flags: ACCESS_READ,
+                         reserved: 0,
+                     });
+-                    for (idx, access) in ref_indices {
++                    for (&idx, (_, access)) in reloc_indices.iter().zip(referenced_resources) {
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+                             resource_index: idx,
+@@ -3264,10 +3264,10 @@
+                             ACCESS_READ,
+                         );
+                     }
+-                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
++                    reloc_indices.reserve(bound_resources.len());
+                     for &(tok, mask) in &bound_resources {
+                         let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+-                        bound_indices.push((ridx, mask));
++                        reloc_indices.push(ridx);
+                         emit_barrier_if_needed(
+                             &mut hazards,
+                             &mut commands,
+@@ -3313,7 +3313,7 @@
+                             reserved: 0,
+                         });
+                     }
+-                    for (ridx, mask) in bound_indices {
++                    for (&ridx, (_, mask)) in reloc_indices.iter().zip(bound_resources) {
+                         let va = resources[ridx as usize].gpu_addr.va;
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+@@ -3404,10 +3404,10 @@
+                             ACCESS_READ,
+                         );
+                     }
+-                    let mut bound_indices: Vec<(u32, u32)> = Vec::with_capacity(bound_resources.len());
++                    reloc_indices.reserve(bound_resources.len());
+                     for &(tok, mask) in &bound_resources {
+                         let ridx = ensure_res(tok, &mut resources, &mut res_index_by_id)?;
+-                        bound_indices.push((ridx, mask));
++                        reloc_indices.push(ridx);
+                         emit_barrier_if_needed(
+                             &mut hazards,
+                             &mut commands,
+@@ -3469,7 +3469,7 @@
+                             reserved: 0,
+                         });
+                     }
+-                    for (ridx, mask) in bound_indices {
++                    for (&ridx, (_, mask)) in reloc_indices.iter().zip(bound_resources) {
+                         let va = resources[ridx as usize].gpu_addr.va;
+                         relocs.push(NmRelocEntry {
+                             command_index: cmd_idx,
+@@ -4392,8 +4392,9 @@
+         };
+ 
+         // C1-P1.2: Mutate cache ownership ONLY after batch validation & serialization succeed!
+-        for (desc, access) in pending_cache_prep {
+-            let act = cache_tracker.prepare_for_gpu(&desc, access);
++        // Explicit leases occupy the resource prefix in lease order; ensure_res only appends.
++        for (desc, (_, access)) in resources.iter().zip(self.explicit_leases.iter()) {
++            let act = cache_tracker.prepare_for_gpu(desc, access);
+             match act {
+                 CacheAction::MakeGpuVisible(_) => {
+                     telemetry.cache_clean_calls += 1;
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -788,6 +788,89 @@
+         // rw_tex written by CS bindless requires MakeCpuVisible on CPU readback
+         let rw_desc = reg.get_live(rw_tex).unwrap().descriptor;
+         assert!(matches!(cache.prepare_for_cpu_read(&rw_desc), CacheAction::MakeCpuVisible(t) if t == rw_tex));
++    }
++
++    #[test]
++    fn freeze_mixed_bindless_relocs_follow_barriers_and_binding_order() {
++        use native_metal_schema::{CommandOpcode, NmCommandRecord, NmRelocEntry};
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut cache = CacheOwnershipTracker::default();
++        let [pool, src, dst] = [1, 2, 3].map(|id| {
++            let desc = make_buffer_desc(id, ADRENO740_VA_START + id * 65536, 32768, 1,
++                                        CoherencyMode::HostImportExplicitMaint);
++            cache.mark_cpu_written(desc.token);
++            reg.register_resource(desc, None, None).unwrap()
++        });
++
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        plan.set_compute_bindless_at(0, pool, 16384, 16384,
++            vec![(dst, ACCESS_WRITE), (src, ACCESS_READ), (src, ACCESS_READ)]).unwrap();
++        plan.set_compute_bindless(1, pool).unwrap();
++        plan.begin_render_pass(true).unwrap();
++        plan.set_graphics_bindless_with_refs(0, pool,
++            vec![(src, ACCESS_READ), (dst, ACCESS_READ)]).unwrap();
++        plan.set_graphics_bindless(1, pool).unwrap();
++        plan.end_render_pass().unwrap();
++        plan.set_compute_bindless_with_refs(0, pool, vec![(src, ACCESS_READ | ACCESS_WRITE)]).unwrap();
++        plan.dispatch_compute([1; 3], [1; 3], Some(pool), vec![(src, ACCESS_READ)], vec![]);
++        plan.dispatch_compute_indirect(dst, 16, [1; 3], 0xFC, None, vec![], vec![]).unwrap();
++
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let bytes = &frozen.batch_bytes;
++        let hdr = validate_command_batch(bytes, 1).unwrap();
++        let ops = bytes[hdr.commands_offset as usize..].chunks_exact(size_of::<NmCommandRecord>())
++            .take(hdr.command_count as usize)
++            .map(|chunk| u16::from_le_bytes(chunk[..2].try_into().unwrap()));
++        use CommandOpcode::*;
++        assert!(ops.eq([SetComputeBindless, SetComputeBindless, BeginPass, Barrier,
++            SetGraphicsBindless, SetGraphicsBindless, EndPass, Barrier, SetComputeBindless,
++            Barrier, DispatchCompute, DispatchComputeIndirect].map(|op| op as u16)));
++
++        let relocs = bytes[hdr.relocs_offset as usize..].chunks_exact(size_of::<NmRelocEntry>())
++            .take(hdr.reloc_count as usize)
++            .map(|chunk| {
++                // A validated wire record contains only integers and need not be aligned.
++                let r: NmRelocEntry = unsafe { core::ptr::read_unaligned(chunk.as_ptr().cast()) };
++                (r.command_index, r.resource_index, r.offset_in_resource, r.access_flags)
++            }).collect::<Vec<_>>();
++        assert_eq!(relocs, [
++            (0, 0, 16384, ACCESS_READ), (0, 2, 0, ACCESS_WRITE),
++            (0, 1, 0, ACCESS_READ), (0, 1, 0, ACCESS_READ),
++            (1, 0, 0, ACCESS_READ),
++            (4, 0, 0, ACCESS_READ), (4, 1, 0, ACCESS_READ), (4, 2, 0, ACCESS_READ),
++            (5, 0, 0, ACCESS_READ),
++            (8, 0, 0, ACCESS_READ), (8, 1, 0, ACCESS_READ | ACCESS_WRITE),
++            (10, 0, 0, ACCESS_READ), (10, 1, 0, ACCESS_READ),
++            (11, 2, 16, ACCESS_READ),
++        ]);
++        assert_eq!(frozen.required_cache_actions, [pool, src, dst].map(CacheAction::MakeGpuVisible));
++        assert_eq!(cache.owner(pool), CacheOwner::Clean);
++        assert_eq!(cache.owner(src), CacheOwner::GpuDirty);
++        assert_eq!(cache.owner(dst), CacheOwner::GpuDirty);
++    }
++
++    #[test]
++    fn freeze_mixed_bindless_errors_preserve_pending_cache_maintenance() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut cache = CacheOwnershipTracker::default();
++        let desc = make_buffer_desc(1, ADRENO740_VA_START, 16384, 1, CoherencyMode::HostImportExplicitMaint);
++        let pool = reg.register_resource(desc, None, None).unwrap();
++        cache.mark_cpu_written(pool);
++        let stale = NmResourceToken { generation: pool.generation + 1, ..pool };
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        plan.set_compute_bindless_with_refs(0, pool, vec![(stale, ACCESS_READ)]).unwrap();
++        assert_eq!(plan.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
++                   PlanError::Resource(ResourceError::ResourceNotLive(stale)));
++        assert_eq!(cache.owner(pool), CacheOwner::CpuDirty);
++
++        let mut plan = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
++        plan.set_compute_bindless(0, pool).unwrap();
++        plan.begin_render_pass(true).unwrap();
++        plan.set_graphics_bindless_at(0, pool, 4096, 16384, vec![]).unwrap();
++        plan.end_render_pass().unwrap();
++        assert_eq!(plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap_err(),
++                   PlanError::Emit(EmitStatus::BoundsOverflow));
++        assert_eq!(cache.owner(pool), CacheOwner::CpuDirty);
+     }
+ 
+     #[test]

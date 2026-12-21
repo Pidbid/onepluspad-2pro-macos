@@ -2,6 +2,7 @@
 #include "Adreno830Batch.h"
 #include "AdrenoPM4.h"
 #include "pm4_a830/pm4_a830.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -14,7 +15,7 @@ int main(int argc, char **argv)
     std::ifstream input(argv[1], std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     assert(!bytes.empty());
-    NmPm4SegmentedResult result{};
+    NmA830Result result{};
     NmPm4EmitConfig cfg{262144, 4096, 32768, 128};
     auto emit = [&](uint64_t gen) {
         return nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), gen, &cfg, &result);
@@ -25,8 +26,9 @@ int main(int argc, char **argv)
     bytes.back() ^= 1;
     assert(emit(1) == NM_EMIT_OK && result.segment_count == 1);
     const std::vector<uint32_t> stream(result.words, result.words + result.word_count);
-    nm_pm4_a830_result_free(&result);
-    assert(!result.words && !result.segments && !result.segment_count);
+    // Keep the first view live across a second emission and release out of order.
+    NmA830Result pending = result;
+    result = {};
     std::vector<AdrenoPM4Packet> packets(stream.size());
     size_t count = 0;
     assert(AdrenoPM4Plan(stream.data(), stream.size(), packets.data(), packets.size(), &count) == AdrenoPM4Success);
@@ -79,6 +81,12 @@ int main(int argc, char **argv)
         offset += s.word_count;
     }
     assert(offset == stream.size() && std::equal(stream.begin(), stream.end(), result.words));
+    assert(pending.segment_count == 1 && pending.segments[0].word_count == stream.size());
+    assert(std::equal(stream.begin(), stream.end(), pending.words));
+    nm_pm4_a830_result_free(&pending);
+    assert(!pending.owner && !pending.words && !pending.segments && !pending.segment_count);
+    nm_pm4_a830_result_free(&pending);
+    assert(result.segments[1].word_offset && std::equal(stream.begin(), stream.end(), result.words));
     nm_pm4_a830_result_free(&result);
     cfg.max_segments = 1;
     assert(emit(1) != NM_EMIT_OK && !result.words && !result.segments);

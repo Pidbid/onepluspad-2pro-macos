@@ -4,7 +4,6 @@
 #include "Adreno830Compute.h"
 #include "Adreno830Draw.h"
 #include "NativeAdrenoABI.h"
-#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -15,9 +14,13 @@ using IB = nm::pm4_a830::A830IbBuilder;
 // nm_v2_batch_commit holds the planner's leases until the returned kernel fence.
 // The kernel accepts an ordered list of IBs on one ring, not independent jobs.
 struct Segments {
-    const NmPm4EmitConfig &cfg;
+    const NmPm4EmitConfig cfg;
+    IB ib;
     std::vector<NmIbSegmentDesc> list;
     uint32_t start = 0, safeEnd = 0;
+
+    explicit Segments(const NmPm4EmitConfig &config)
+        : cfg(config), ib(cfg.max_dwords_per_ib * cfg.max_segments) {}
 
     NmEmitStatus checkpoint(uint32_t end)
     {
@@ -110,7 +113,7 @@ struct Batch {
 };
 
 NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
-                    const NmPm4EmitConfig &cfg, NmPm4SegmentedResult &out)
+                    const NmPm4EmitConfig &cfg, NmA830Result &out)
 {
     auto st = nm_command_batch_validate(bytes, size, generation);
     if (st != NM_EMIT_OK) return st;
@@ -126,10 +129,13 @@ NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
     if (!h.command_count) return NM_EMIT_OK;
 
     // Batch data is byte storage, not necessarily aligned for C++ object loads.
-    std::vector<NmResourceDescriptor> resources(h.resource_count);
-    if (h.resources_bytes) std::memcpy(resources.data(), bytes + h.resources_offset, h.resources_bytes);
-    IB ib(cfg.max_dwords_per_ib * cfg.max_segments);
-    Segments segments{cfg, {}};
+    std::unique_ptr<NmResourceDescriptor[]> resources;
+    if (h.resources_bytes) {
+        resources = std::make_unique_for_overwrite<NmResourceDescriptor[]>(h.resource_count);
+        std::memcpy(resources.get(), bytes + h.resources_offset, h.resources_bytes);
+    }
+    auto segments = std::make_unique<Segments>(cfg);
+    auto &ib = segments->ib;
     Batch pipeline;
     st = ib.emit_ib1_preamble();
     if (st != NM_EMIT_OK) return st;
@@ -137,10 +143,10 @@ NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
     for (uint32_t i = 0; i < h.command_count; ++i) {
         std::memcpy(&cmd, bytes + h.commands_offset + i * sizeof(cmd), sizeof(cmd));
         const uint8_t *payload = cmd.payload_bytes ? bytes + h.payload_offset + cmd.payload_offset : nullptr;
-        st = pipeline.emit(ib, cmd, payload, resources.data(), h.resource_count);
+        st = pipeline.emit(ib, cmd, payload, resources.get(), h.resource_count);
         if (st != NM_EMIT_OK) return st;
         if (!pipeline.graphics.passId && (cmd.flags & NM_CMD_FLAG_SAFE_SPLIT_POINT)) {
-            st = segments.checkpoint(ib.word_count());
+            st = segments->checkpoint(ib.word_count());
             if (st != NM_EMIT_OK) return st;
         }
     }
@@ -150,26 +156,20 @@ NmEmitStatus encode(const uint8_t *bytes, size_t size, uint64_t generation,
         st = ib.emit_barrier(true, true, true);
         if (st != NM_EMIT_OK) return st;
     }
-    st = segments.checkpoint(ib.word_count());
+    st = segments->checkpoint(ib.word_count());
     if (st != NM_EMIT_OK) return st;
-    const auto start = segments.start;
-    auto &list = segments.list;
+    const auto start = segments->start;
+    auto &list = segments->list;
     list.push_back({uint32_t(list.size()), start, ib.word_count() - start, 0, 0, 0, 0, 0});
-    auto words = std::make_unique_for_overwrite<uint32_t[]>(ib.word_count());
-    auto slices = std::make_unique_for_overwrite<NmIbSegmentDesc[]>(list.size());
-    std::copy(ib.words().begin(), ib.words().end(), words.get());
-    std::copy(list.begin(), list.end(), slices.get());
-    out.word_count = ib.word_count();
-    out.segment_count = uint32_t(list.size());
-    out.words = words.release();
-    out.segments = slices.release();
+    // No more writes: both vectors stay valid until submit_ibs copies into GPU buffers.
+    out = {ib.words().data(), list.data(), segments.release(), ib.word_count(), uint32_t(list.size())};
     return NM_EMIT_OK;
 }
 } // namespace
 } // namespace adreno830
 
 extern "C" NmEmitStatus nm_pm4_a830_emit_batch_inprocess(const uint8_t *bytes, size_t size,
-    uint64_t generation, const NmPm4EmitConfig *config, NmPm4SegmentedResult *out)
+    uint64_t generation, const NmPm4EmitConfig *config, NmA830Result *out)
 {
     if (!out) return NM_EMIT_ERR_INVALID_ARGUMENT;
     *out = {};
@@ -181,10 +181,9 @@ extern "C" NmEmitStatus nm_pm4_a830_emit_batch_inprocess(const uint8_t *bytes, s
     }
 }
 
-extern "C" void nm_pm4_a830_result_free(NmPm4SegmentedResult *result)
+extern "C" void nm_pm4_a830_result_free(NmA830Result *result)
 {
     if (!result) return;
-    delete[] result->words;
-    delete[] result->segments;
+    delete static_cast<adreno830::Segments *>(result->owner);
     *result = {};
 }
