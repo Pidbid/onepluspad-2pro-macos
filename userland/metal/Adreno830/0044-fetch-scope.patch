@@ -1,0 +1,76 @@
+SPDX-License-Identifier: MIT
+Keep implicit framebuffer fetch distinct from API memory barriers.
+See deanu/onepluspad-2pro-macos 0903a18 (FB-only barrier scope) and
+Turnip 0029 (SYSMEM drain). Keep all planner downgrade decisions.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15713,7 +15713,8 @@
+     // #354 #5: When the fragment shader uses framebuffer fetch [[color(i)]] and earlier draws have
+     // already rendered into the pass attachments, flush CCU color + invalidate UCHE before reading.
+     if (_pipeline->_fsFbFetchMask != 0u && _hasDrawnInPass) {
+-        const int32_t fbrc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
++        // Only the implicit attachment dependency may use the narrower CCU drain.
++        const int32_t fbrc = nm_v2_batch_barrier(_cmdBuf->_batch, 2u, 1u);
+         if (fbrc != NM_V2_OK) {
+             [self _recordError:fbrc message:@"framebuffer fetch coherency barrier failed"];
+             return NO;
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4331,7 +4331,11 @@
+         let Ok(mut p) = b.plan.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+-        p.explicit_barrier(flush_cache != 0, invalidate_cache != 0);
++        if flush_cache == 2 && invalidate_cache == 1 {
++            p.framebuffer_fetch_barrier();
++        } else {
++            p.explicit_barrier(flush_cache != 0, invalidate_cache != 0);
++        }
+         NM_V2_OK
+     })
+ }
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -317,6 +317,7 @@
+     ExplicitBarrier {
+         flush_cache: bool,
+         invalidate_cache: bool,
++        framebuffer_fetch: bool,
+     },
+     WriteTimestamp {
+         dst: NmResourceToken,
+@@ -1401,6 +1402,15 @@
+         self.ops.push(PlannedOp::ExplicitBarrier {
+             flush_cache,
+             invalidate_cache,
++            framebuffer_fetch: false,
++        });
++    }
++
++    pub fn framebuffer_fetch_barrier(&mut self) {
++        self.ops.push(PlannedOp::ExplicitBarrier {
++            flush_cache: true,
++            invalidate_cache: true,
++            framebuffer_fetch: true,
+         });
+     }
+ 
+@@ -4198,6 +4208,7 @@
+                 PlannedOp::ExplicitBarrier {
+                     flush_cache,
+                     invalidate_cache,
++                    framebuffer_fetch,
+                 } => {
+                     let mut bflags = base_flags;
+                     if flush_cache {
+@@ -4214,7 +4225,8 @@
+                         resource_count: 0,
+                         payload_offset: 0,
+                         payload_bytes: 0,
+-                        inline_args: [0, 0, 0, 0, 0],
++                        // The first two arguments carry stage masks for resource hazards.
++                        inline_args: [0, 0, 0, 0, u64::from(framebuffer_fetch)],
+                     });
+                 }
+                 PlannedOp::WriteTimestamp { dst, dst_offset } => {

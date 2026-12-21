@@ -1021,6 +1021,25 @@ NmEmitStatus draw(DrawState &s, nm::pm4_a830::A830IbBuilder &ib, const NmCommand
     }
     if (!s.passId || cmd.pass_id != s.passId) return invalid;
     switch (cmd.opcode) {
+    case NM_CMD_BARRIER: {
+        if (size) return invalid;
+        const bool flush = cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH;
+        const bool invalidate = cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        if (!flush || !invalidate) return ib.emit_barrier(flush, invalidate, flush || invalidate);
+        // Turnip 0029 tu_sysmem_feedback_flush: publish attachments to texture reads.
+        // Resource hazards carry stage masks and still need the full cache transition.
+        if (!s.tile.va && a[4] == 1 && !a[0] && !a[1]) {
+            EMIT(event(ib, CCU_CLEAN_COLOR));
+            EMIT(event(ib, CCU_CLEAN_DEPTH));
+            EMIT(event(ib, CACHE_INVALIDATE7));
+            EMIT(event(ib, CCU_RESOLVE_CLEAN));
+            EMIT(ib.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0));
+            EMIT(ib.emit_wfi());
+        } else {
+            EMIT(ib.emit_barrier(true, true, true));
+        }
+        return ib.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+    }
     case NM_CMD_SET_GRAPHICS_CONSTANTS: case NM_CMD_SET_SHADER_UBO:
         return shaderData(s, ib, cmd, payload, refs);
     case NM_CMD_END_PASS:

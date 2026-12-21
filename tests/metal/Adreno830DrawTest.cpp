@@ -106,6 +106,42 @@ struct Scene {
     void end() { assert(run(2) == NM_EMIT_OK && !state.passId); }
 };
 
+static void feedbackBarriers() {
+    A830IbBuilder full;
+    assert(full.emit_barrier(true, true, true) == NM_EMIT_OK);
+    assert(full.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0) == NM_EMIT_OK);
+    for (bool tile : {false, true}) {
+        Scene scene;
+        if (tile) scene.pass.render_mode = NM_RENDER_MODE_GMEM;
+        scene.start();
+        NmCommandRecord cmd{.opcode = NM_CMD_BARRIER,
+            .flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE, .pass_id = 1};
+        for (unsigned kind = 0; kind < 3; ++kind) {
+            cmd.inline_args[0] = kind == 1 ? 1 : 0;
+            cmd.inline_args[1] = kind == 1 ? 2 : 0;
+            cmd.inline_args[4] = kind == 2;
+            size_t i = scene.ib.word_count();
+            assert(draw(scene.state, scene.ib, cmd, nullptr, nullptr, 0) == NM_EMIT_OK);
+            const auto &words = scene.ib.words();
+            if (tile || kind != 2) {
+                assert(std::equal(full.words().begin(), full.words().end(), words.begin() + i, words.end()));
+                continue;
+            }
+            for (auto event : {CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_INVALIDATE7, CCU_RESOLVE_CLEAN}) {
+                const auto h = words.at(i++);
+                assert(cp_type7_opcode(h) == CP_EVENT_WRITE7 && type7_pkt_size(h) == 1);
+                assert((words.at(i++) & 255) == unsigned(event));
+            }
+            for (auto op : {CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME}) {
+                const auto h = words.at(i++);
+                assert(cp_type7_opcode(h) == op && !type7_pkt_size(h));
+            }
+            assert(i == words.size());
+        }
+        scene.end();
+    }
+}
+
 static void viewportUpdates() {
     Scene s;
     s.start();
@@ -371,6 +407,7 @@ static void recycledTables() {
 
 int main() {
     recycledTables();
+    feedbackBarriers();
     viewportUpdates();
     driverParams();
     vertexRebind();
