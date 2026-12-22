@@ -26,6 +26,8 @@ Additional cross-platform subcommands (same source and compiler on both OSes):
 
 Keep resolution, refresh rate, power, initial temperature, thread count, tool version and interaction script identical. Run each configuration at least three times, retain individual results and report the median. Compare mode=0, mode=2 and Ubuntu with the same compiled workload; record temperatures and frequency readback. Measure frames separately over identical interaction windows, without concurrent CPU stress.
 
+On the tablet, run `./erhai-a830-readback` alongside `erhai-pixel-regression` as a regular macOS user. It checks direct writes across a GPU page boundary, then the default Metal device's indexed scissor draws with padded readback and fenced copies through an untracked texture view. It stops with a nonzero exit status on the first failure. All three cases must print `PASS`.
+
 The same build makes the measuring tools of [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh), kept unchanged under `snapdragon-hackintosh/` (its `ORIGIN.toml`), so that results compare with those it publishes for the Snapdragon X Elite:
 
 - `erhai-mem-bw-macos` and `erhai-mem-bw-linux` (`cpu_mem_bw.c`, both at `-O3`): Read, Write, Copy and Triad DRAM bandwidth over three arrays of `--mb` MiB each (default 256), best and median of `--reps`, for each count in `--threads` (default 1,4,8,12; this SoC has eight cores, so pass `--threads=1,2,8`).

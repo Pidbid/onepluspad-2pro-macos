@@ -26,6 +26,8 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 
 比较时固定分辨率、刷新率、供电、温度起点、线程数、工具版本和操作脚本；每种配置至少三次，保留每次结果并报告中位数。先测 mode=0，再测 mode=2，最后用相同二进制工作负载测 Ubuntu；另记温度及频率读回。帧数在相同操作时间窗内独立测，不与 CPU 压力测试同时跑。
 
+在平板上以 macOS 普通用户运行 `erhai-pixel-regression` 时，另运行 `./erhai-a830-readback`。它先验证直接跨 GPU 页写入，再验证默认 Metal 设备的索引裁剪绘制和带行距回读、非跟踪纹理视图的围栏同步与拷贝。首项失败即以非零状态退出，三项均须输出 `PASS`。
+
 同一次构建也生成 [Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的测量工具，原样放在 `snapdragon-hackintosh/`（见其 `ORIGIN.toml`），结果可与它公布的 Snapdragon X Elite 数据对比：
 
 - `erhai-mem-bw-macos` 与 `erhai-mem-bw-linux`（`cpu_mem_bw.c`，两端均 `-O3`）：在三个各 `--mb` MiB（默认 256）的数组上测 Read、Write、Copy、Triad 内存带宽，对 `--threads` 中每个线程数（默认 1,4,8,12；本 SoC 八核，请用 `--threads=1,2,8`）取 `--reps` 次的最佳值与中位数。

@@ -33,8 +33,26 @@ for name,source,language,frameworks in (
 ):
     run(cc,*macos,*language,'-O2','-fobjc-arc','-c',tools/source,'-o',out/(name+'.o'))
     link(name,[out/(name+'.o')],*(v for f in frameworks for v in ('-framework',f)),'-lobjc',*(['-lc++'] if source.endswith('.mm') else []))
+# Use the driver's packet builder without pulling kernel-only self-test paths into userspace.
+gpu=root.parents[1]/'drivers/soc/gpu/Sm8750Gpu'
+a=gpu/'adreno830'
+pm4=gpu/'kits/AdrenoPM4'
+readback='erhai-a830-readback'
+objects=[]
+for source,flags in (
+    (pm4/'AdrenoPM4.c',['-std=c11']),
+    (a/'A830SelfTest.cpp',['-std=c++17','-DADRENO830_HOST_TEST','-I',pm4]),
+    (a/'NativeAdrenoClient.cpp',['-std=c++17']),
+    (root/'tests/Adreno830CrossPage.cpp',['-std=c++17','-DADRENO830_HOST_TEST','-I',a,'-I',gpu/'board']),
+    (root/'tests/erhai-a830-readback.mm',['-std=c++17','-fobjc-arc']),
+):
+    obj=out/(source.stem+'.o')
+    run(cc,*macos,*flags,'-O2','-c',source,'-o',obj)
+    objects.append(obj)
+link(readback,objects,'-dead_strip','-framework','IOKit','-framework','CoreFoundation',
+     '-framework','Foundation','-framework','Metal','-lobjc','-lc++')
 # Reuse the project's CodeDirectory reader; one line per macOS binary for trust_bundle.
 import runpy
 trust=runpy.run_path(str(root.parent/'camera/trust.py'))
-macos_binaries=('erhai-bench-macos','erhai-mem-bw-macos','erhai-gpu-microbench','erhai-pixel-regression','erhai-mouse-drag','erhai-window-drag','erhai-safari-drag')
+macos_binaries=('erhai-bench-macos','erhai-mem-bw-macos','erhai-gpu-microbench','erhai-pixel-regression','erhai-mouse-drag','erhai-window-drag','erhai-safari-drag',readback)
 (out/'cdhash.txt').write_text(''.join(f"{trust['cdhash'](out/name).hex()} {name}\n" for name in macos_binaries))
