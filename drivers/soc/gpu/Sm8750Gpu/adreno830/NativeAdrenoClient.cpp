@@ -11,9 +11,13 @@ IOReturn NativeAdrenoClient::open(const NativeAdrenoTransport *transport)
     const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodQuery,
         nullptr,0,&reply,sizeof(reply));
     if(status) {transport_={};return status;}
+    // nativeMetalQueryFlags replaces GpuPrivate with SubmitManifest and optionally STAT.
+    const uint32_t known=(reply.flags&NativeAdrenoParamsSubmitManifest)
+        ? uint32_t(NativeAdrenoParamsHostImport)|NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsStatusPage
+        : uint32_t(NativeAdrenoParamsHostImport)|NativeAdrenoParamsGpuPrivate;
     if(reply.abi_version!=NativeAdrenoAbiVersion || reply.input_bits<32 ||
         reply.input_bits>48 || reply.output_bits<32 || reply.output_bits>48 ||
-        !reply.max_bo_bytes || (reply.flags&~uint32_t(NativeAdrenoParamsHostImport))) {transport_={};return kIOReturnUnsupported;}
+        !reply.max_bo_bytes || (reply.flags&~known)) {transport_={};return kIOReturnUnsupported;}
     params_=reply;open_=true;
     return kIOReturnSuccess;
 }
