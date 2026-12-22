@@ -1,0 +1,124 @@
+SPDX-License-Identifier: MIT
+Bound busy retries while retaining the uploaded IBs and original dependency.
+
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -271,6 +271,9 @@
+     quarantined_raw_bos: BTreeMap<u64, QuarantinedRawBo>,
+     last_failed_rollback_token: Option<NmResourceToken>,
+     retired_ib_bytes: u64,
++    pub submit_busy_count: u64,
++    pub submit_retry_count: u64,
++    pub submit_busy_wait_ns: u64,
+     pub ib_pool_hits: u64,
+     pub ib_pool_misses: u64,
+     pub cpu_clean_count: u64,
+@@ -336,6 +339,9 @@
+             quarantined_raw_bos: BTreeMap::new(),
+             last_failed_rollback_token: None,
+             retired_ib_bytes: 0,
++            submit_busy_count: 0,
++            submit_retry_count: 0,
++            submit_busy_wait_ns: 0,
+             ib_pool_hits: 0,
+             ib_pool_misses: 0,
+             cpu_clean_count: 0,
+@@ -799,6 +805,82 @@
+             ));
+         }
+         Ok(())
++    }
++
++    // Sm8750Gpu rejects Busy before publishing the job. Never retry other
++    // transport errors: the kernel may already own the IBs in that case.
++    fn submit_with_backpressure(
++        &mut self,
++        sub: &NativeAdrenoAbiSubmit,
++        rep: &mut NativeAdrenoAbiSubmitReply,
++    ) -> Result<usize, XnuAdrenoError> {
++        use std::time::{Duration, Instant};
++        const BUSY: i32 = 0xe00002d5u32 as i32;
++        const TIMEOUT: i32 = 0xe00002d6u32 as i32;
++        let mut started = None;
++        let mut cursor = 0;
++        let mut last_waited = None;
++        let mut backoffs = 0;
++        loop {
++            let busy = match self.transport.call_tunnel(method::SUBMIT, as_bytes(sub), as_bytes_mut(rep)) {
++                Err(e @ XnuAdrenoError::IoKitError { method: method::SUBMIT, status: BUSY })
++                    if self.dev_info.chip_id == native_metal_schema::ADRENO830_CHIP_ID_KGSL => e,
++                result => return result,
++            };
++            self.submit_busy_count += 1;
++            // Limit additional waits, not time inside an uninterruptible kernel call.
++            let start = *started.get_or_insert_with(Instant::now);
++            let budget = Duration::from_nanos(sub.wait_timeout_ns).min(Duration::from_millis(50));
++            // Each job appends its IBs together. Walk the queue once without
++            // assuming fence values increase or retiring any pending entries.
++            let next = loop {
++                let Some(ib) = self.pending_ibs.get(cursor) else { break None };
++                cursor += 1;
++                let fence = ib.fence;
++                if fence.generation == self.address_space_generation && last_waited != Some(fence.value) {
++                    break Some(fence);
++                }
++            };
++            let mut left = budget.saturating_sub(start.elapsed());
++            if left < Duration::from_micros(1) {
++                return Err(busy);
++            }
++            let before = Instant::now();
++            let result = if let Some(fence) = next {
++                last_waited = Some(fence.value);
++                loop {
++                    // Recovery or a signal can end WAIT_FENCE early. Stay on
++                    // this fence until it completes or the shared budget expires.
++                    let timeout = match self.wait(fence, left.as_nanos() as u64) {
++                        Err(e @ XnuAdrenoError::IoKitError { method: method::WAIT_FENCE, status: TIMEOUT }) => e,
++                        result => break result.map(|_| ()),
++                    };
++                    left = budget.saturating_sub(start.elapsed());
++                    if left < Duration::from_micros(1) {
++                        break Err(timeout);
++                    }
++                    std::thread::sleep(left.min(Duration::from_micros(100)));
++                    left = budget.saturating_sub(start.elapsed());
++                    if left < Duration::from_micros(1) {
++                        break Err(timeout);
++                    }
++                }
++            } else {
++                // Ring contention from another connection: no local fence to wait on.
++                if backoffs == 8 {
++                    return Err(busy);
++                }
++                std::thread::sleep(left.min(Duration::from_micros(100 << backoffs.min(4))));
++                backoffs += 1;
++                self.poll_status().map(|_| ())
++            };
++            self.submit_busy_wait_ns = self.submit_busy_wait_ns.saturating_add(before.elapsed().as_nanos() as u64);
++            result?;
++            if start.elapsed() >= budget {
++                return Err(busy);
++            }
++            self.submit_retry_count += 1;
++        }
+     }
+ 
+     /// Uploads one or more PM4 IB word slices into kernel BOs and submits them via
+@@ -984,13 +1066,9 @@
+         }
+ 
+         let mut rep = NativeAdrenoAbiSubmitReply::default();
+-        if let Err(e) = self
+-            .transport
+-            .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+-        {
+-            let g = self.address_space_generation;
++        if let Err(e) = self.submit_with_backpressure(&sub, &mut rep) {
+             for (h, tok, ptr, va, sz) in uploaded {
+-                self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
++                self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+             }
+             return Err(e);
+         }

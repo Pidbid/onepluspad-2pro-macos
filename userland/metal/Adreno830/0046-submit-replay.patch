@@ -1,0 +1,145 @@
+SPDX-License-Identifier: MIT
+Preserve suspension events observed during submit backpressure until fence completion.
+
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -286,6 +286,16 @@
+                 self.queue_failed_bo_free(tok);
+             }
+         }
++    }
++
++    fn submit_failed(&mut self, error: backend_xnu_adreno::XnuAdrenoError) -> i32 {
++        // Busy retry can consume the suspension before a completion waiter sees it.
++        // Reject this batch, but keep earlier leases until their own waits succeed.
++        if matches!(error, backend_xnu_adreno::XnuAdrenoError::GpuSuspended { .. }) {
++            self.recovered_through = self.last_submitted_fence;
++        }
++        self.last_error = format!("submit_ibs failed: {:?}", error);
++        NM_V2_ERR_BACKEND
+     }
+ 
+     // Called only after WAIT_FENCE confirmed retirement. Erhai does not identify
+@@ -4786,7 +4796,7 @@
+ 
+         // Emit the A830 instruction stream before acquiring a kernel fence.
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
+-        let fence = {
++        let submit_res = {
+             let cfg = NmPm4EmitConfig {
+                 max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
+                 max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
+@@ -4815,7 +4825,7 @@
+                 );
+                 return NM_V2_ERR_EMIT;
+             }
+-            let submit_res = if seg_res.segment_count == 0 {
++            if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+                 g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
+@@ -4849,26 +4859,17 @@
+                 } else {
+                     g.backend.submit_ibs(&slices, None, 5_000_000_000)
+                 }
+-            };
+-            match submit_res {
+-                Ok(f) => f,
+-                Err(e) => {
+-                    g.last_error = format!("submit_ibs failed: {:?}", e);
+-                    return NM_V2_ERR_BACKEND;
+-                }
+             }
+         };
+ 
+         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+-        let fence = {
++        let submit_res = {
+             let nop = [0x7010_0001u32, 0u32];
+-            match g.backend.submit_ibs(&[&nop], None, 5_000_000_000) {
+-                Ok(f) => f,
+-                Err(e) => {
+-                    g.last_error = format!("submit_ibs failed: {:?}", e);
+-                    return NM_V2_ERR_BACKEND;
+-                }
+-            }
++            g.backend.submit_ibs(&[&nop], None, 5_000_000_000)
++        };
++        let fence = match submit_res {
++            Ok(fence) => fence,
++            Err(error) => return g.submit_failed(error),
+         };
+ 
+         // Infallibly bind pre-validated leases & inflight slot to the live kernel fence.
+@@ -5090,6 +5091,53 @@
+ mod tests {
+     use super::*;
+ 
++    fn submit_fill(dev: *mut NmV2Device, buf: &NmV2ResourceInfo) -> u64 {
++        let mut batch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        assert_eq!(nm_v2_batch_blit_fill_buffer(batch, buf.token_id, buf.token_generation,
++            buf.token_kind, buf.token_flags, 0, 256, 42), NM_V2_OK);
++        let mut fence = 0;
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        nm_v2_batch_destroy(batch);
++        fence
++    }
++
++    #[test]
++    fn submit_suspension_marks_inflight_results_without_retiring_them() {
++        use backend_xnu_adreno::{abi::method, XnuAdrenoError};
++
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut buf = NmV2ResourceInfo::default();
++        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096,
++            PixelFormat::None as u16, 4096, 1, 4096, 0, &mut buf), NM_V2_OK);
++        let first = submit_fill(dev, &buf);
++        let second = submit_fill(dev, &buf);
++        {
++            let mut g = unsafe { &*dev }.inner.lock().unwrap();
++            let event = XnuAdrenoError::GpuSuspended { suspends_before: 0, suspends_after: 1 };
++            assert_eq!(g.submit_failed(event), NM_V2_ERR_BACKEND);
++            assert!(g.last_error.contains("GpuSuspended"));
++            assert_eq!(g.last_completed_fence, 0);
++            assert_eq!(g.lifecycle.inflight_count(), 2);
++            assert!(g.submitted_fences.contains_key(&first));
++            assert!(g.submitted_fences.contains_key(&second));
++        }
++        assert_eq!(nm_v2_wait_fence(dev, first, 1_000_000), NM_V2_ERR_RECOVERED);
++        assert_eq!(nm_v2_wait_fence(dev, second, 1_000_000), NM_V2_ERR_RECOVERED);
++
++        let next = submit_fill(dev, &buf);
++        {
++            let mut g = unsafe { &*dev }.inner.lock().unwrap();
++            let busy = XnuAdrenoError::IoKitError { method: method::SUBMIT, status: 0xe00002d5u32 as i32 };
++            assert_eq!(g.submit_failed(busy), NM_V2_ERR_BACKEND);
++            assert!(g.last_error.contains("IoKitError"));
++        }
++        assert_eq!(nm_v2_wait_fence(dev, next, 1_000_000), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn recovery_retires_only_confirmed_jobs_and_discards_uncertain_results() {
+         let mut dev = core::ptr::null_mut();
+@@ -5097,16 +5145,7 @@
+         let mut buf = NmV2ResourceInfo::default();
+         assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096,
+             PixelFormat::None as u16, 4096, 1, 4096, 0, &mut buf), NM_V2_OK);
+-        let submit = || {
+-            let mut batch = core::ptr::null_mut();
+-            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+-            assert_eq!(nm_v2_batch_blit_fill_buffer(batch, buf.token_id, buf.token_generation,
+-                buf.token_kind, buf.token_flags, 0, 256, 42), NM_V2_OK);
+-            let mut fence = 0;
+-            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+-            nm_v2_batch_destroy(batch);
+-            fence
+-        };
++        let submit = || submit_fill(dev, &buf);
+         let first = submit();
+         let second = submit();
+         {

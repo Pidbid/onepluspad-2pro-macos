@@ -1,0 +1,62 @@
+SPDX-License-Identifier: MIT
+Resume destruction at the first failed mapping or lease release.
+
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -757,40 +757,28 @@
+         }
+         // C2-P0.4: Validate & keep BO handle in `self.bos` until kernel BO_FREE succeeds so a
+         // transient kernel error can be retried and never drops the handle silently.
+-        let (handle, cpu_token, cpu_ptr, iova, size_bytes) = {
+-            let bo = self
+-                .bos
+-                .get(&token.id)
+-                .filter(|b| b.token == token)
+-                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+-            (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
+-        };
+-        if let Some(tok) = cpu_token {
+-            if let Some(ptr) = cpu_ptr {
+-                let _ = self.transport.unmap_cpu_view(tok, ptr);
++        let bo = self.bos.get_mut(&token.id)
++            .filter(|b| b.token == token)
++            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
++        // Commit each step only after success. A later destroy/retire retry must
++        // neither unmap a stale user address nor skip a live kernel lease.
++        if let Some(tok) = bo.cpu_token {
++            if let Some(ptr) = bo.cpu_ptr {
++                self.transport.unmap_cpu_view(tok, ptr)?;
++                bo.cpu_ptr = None;
+             }
+             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+-                handle,
++                handle: bo.handle,
+                 token: tok,
+                 reserved: 0,
+             };
+-            let _ = self
+-                .transport
+-                .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
+-            if let Some(bo) = self.bos.get_mut(&token.id) {
+-                bo.cpu_ptr = None;
+-                bo.cpu_token = None;
+-            }
+-        }
+-        let free_req = NativeAdrenoAbiBoFree { handle };
+-        let free_res = self
+-            .transport
+-            .call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut []);
+-        // P1-2 & C2-P0.4: Check BO_FREE result BEFORE removing BO entry or recycling IOVA so a
+-        // failed kernel free quarantines the VA range and retains the handle for retry.
+-        free_res?;
++            self.transport.call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut [])?;
++            bo.cpu_token = None;
++        }
++        let free_req = NativeAdrenoAbiBoFree { handle: bo.handle };
++        self.transport.call_tunnel(method::BO_FREE, as_bytes(&free_req), &mut [])?;
++        self.iova_alloc.free(bo.iova, bo.size_bytes);
+         self.bos.remove(&token.id);
+-        self.iova_alloc.free(iova, size_bytes);
+         Ok(())
+     }
+ 

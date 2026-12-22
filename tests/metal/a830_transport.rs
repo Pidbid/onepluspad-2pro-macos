@@ -9,6 +9,13 @@ struct Client {
     wire: MockXnuTransport,
     calls: Arc<Mutex<Vec<u32>>>,
     info: NativeAdrenoAbiDeviceInfo,
+    busy: usize,
+    rejected: Vec<Vec<u8>>,
+    waits: Vec<u64>,
+    blocked_until: Option<u64>,
+    early_timeouts: usize,
+    reject_view_unmap: bool,
+    view_unmaps: usize,
 }
 
 impl Client {
@@ -30,14 +37,200 @@ impl XnuAdrenoTransport for Client {
             output.copy_from_slice(as_bytes(&self.info));
             return Ok(output.len());
         }
+        if op == method::SUBMIT && (self.busy != 0 || self.blocked_until.is_some()) {
+            self.busy = self.busy.saturating_sub(1);
+            self.rejected.push(input.to_vec());
+            return Err(busy_error());
+        }
+        if op == method::SUBMIT && !self.rejected.is_empty() {
+            assert!(self.rejected.iter().all(|req| req == input));
+            self.rejected.clear();
+        }
+        if op == method::WAIT_FENCE {
+            let mut req = NativeAdrenoAbiWaitFence::default();
+            as_bytes_mut(&mut req).copy_from_slice(input);
+            self.waits.push(req.fence);
+            if self.early_timeouts != 0 {
+                self.early_timeouts -= 1;
+                return Err(XnuAdrenoError::IoKitError { method: op, status: 0xe00002d6u32 as i32 });
+            }
+            if Some(req.fence) == self.blocked_until { self.blocked_until = None; }
+        }
         self.wire.call_tunnel(op, input, output)
     }
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
         self.wire.map_cpu_view(token)
     }
     fn unmap_cpu_view(&mut self, token: u32, ptr: *mut u8) -> Result<(), XnuAdrenoError> {
+        self.view_unmaps += 1;
+        if self.reject_view_unmap {
+            return Err(XnuAdrenoError::IoKitError { method: method::BO_CPU_UNMAP, status: -1 });
+        }
         self.wire.unmap_cpu_view(token, ptr)
     }
+}
+
+fn busy_error() -> XnuAdrenoError {
+    XnuAdrenoError::IoKitError { method: method::SUBMIT, status: 0xe00002d5u32 as i32 }
+}
+
+const NOP: &[u32] = &[0x70100001, 0];
+
+#[test]
+fn busy_waits_once_per_job_and_preserves_the_dependency_and_ibs() {
+    let mut c = Client::new();
+    c.info.va_size = 4 * 4096;
+    let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+    let first = gpu.submit_ibs(&[NOP, NOP], None, 0).unwrap();
+    let second = gpu.submit_ibs(&[NOP], None, 0).unwrap();
+    gpu.transport_mut().busy = 2;
+    let last = gpu.submit_ibs(&[NOP], Some(second), 5_000_000_000).unwrap();
+    assert_eq!(gpu.transport().waits, [first.value, second.value]);
+    assert_eq!(gpu.transport().wire.submitted_ib_count, 4);
+    assert_eq!(gpu.pending_ib_count(), 4);
+    assert_eq!(last.value, second.value + 1);
+    assert_eq!((gpu.submit_busy_count, gpu.submit_retry_count), (2, 2));
+    gpu.retire(last).unwrap();
+    assert_eq!(gpu.pending_ib_count(), 0);
+}
+
+#[test]
+fn busy_without_local_work_is_bounded_and_never_fakes_completion() {
+    for timeout in [0, 1, 5_000_000_000] {
+        let mut c = Client::new();
+        c.busy = usize::MAX;
+        let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+        assert_eq!(gpu.submit_ibs(&[NOP], None, timeout).unwrap_err(), busy_error());
+        assert!(gpu.transport().waits.is_empty());
+        assert!(gpu.submit_retry_count <= 8);
+        if timeout <= 1 { assert_eq!(gpu.submit_retry_count, 0); }
+        assert_eq!(gpu.transport().wire.live_bo_count(), 0);
+        assert_eq!(gpu.free_iova_bytes(), 8192);
+        assert_eq!(gpu.pending_ib_count(), 0);
+    }
+    let mut c = Client::new();
+    c.busy = 1;
+    let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+    let job = gpu.submit_ibs(&[NOP], None, 5_000_000_000).unwrap();
+    assert_eq!(gpu.transport().wire.submitted_ib_count, 1);
+    assert!(gpu.transport().waits.is_empty());
+    gpu.retire(job).unwrap();
+}
+
+#[test]
+fn completed_but_unretired_fences_do_not_exhaust_the_wait_budget() {
+    let mut c = Client::new();
+    c.info.va_size = 10 * 4096;
+    let mut gpu = XnuAdrenoBackend::new(c, 1).unwrap();
+    let jobs: Vec<_> = (0..9).map(|_| gpu.submit_ibs(&[NOP], None, 0).unwrap()).collect();
+    gpu.transport_mut().blocked_until = Some(jobs[8].value);
+    let last = gpu.submit_ibs(&[NOP], Some(jobs[8]), 5_000_000_000).unwrap();
+    assert_eq!(gpu.transport().waits, jobs.iter().map(|f| f.value).collect::<Vec<_>>());
+    assert_eq!(gpu.transport().wire.submitted_ib_count, 10);
+    assert_eq!(gpu.pending_ib_count(), 10);
+    gpu.retire(last).unwrap();
+}
+
+#[test]
+fn interrupted_wait_rechecks_the_same_fence_without_resubmitting() {
+    let mut gpu = XnuAdrenoBackend::new(Client::new(), 1).unwrap();
+    let first = gpu.submit_ibs(&[NOP], None, 0).unwrap();
+    gpu.transport_mut().busy = 1;
+    gpu.transport_mut().early_timeouts = 2;
+    let second = gpu.submit_ibs(&[NOP], None, 5_000_000_000).unwrap();
+    let c = gpu.transport();
+    assert_eq!(c.waits, [first.value; 3]);
+    let ops: Vec<_> = c.calls.lock().unwrap().iter().copied()
+        .filter(|op| matches!(*op, method::SUBMIT | method::WAIT_FENCE)).collect();
+    use method::{SUBMIT, WAIT_FENCE};
+    assert_eq!(ops, [SUBMIT, SUBMIT, WAIT_FENCE, WAIT_FENCE, WAIT_FENCE, SUBMIT]);
+    gpu.retire(second).unwrap();
+}
+
+#[test]
+fn timeout_or_replay_during_backpressure_never_reissues_or_retires() {
+    for replay in [false, true] {
+        let mut gpu = XnuAdrenoBackend::new(Client::new(), 1).unwrap();
+        let first = gpu.submit_ibs(&[NOP], None, 0).unwrap();
+        let c = gpu.transport_mut();
+        c.busy = 1;
+        if replay { c.wire.suspends += 1; } else { c.early_timeouts = usize::MAX; }
+        let err = gpu.submit_ibs(&[NOP], None, 5_000_000_000).unwrap_err();
+        if replay {
+            assert!(matches!(err, XnuAdrenoError::GpuSuspended { .. }));
+            assert_eq!(gpu.address_space_generation(), first.generation);
+        } else {
+            assert!(matches!(err, XnuAdrenoError::IoKitError { method: method::WAIT_FENCE, status: -536_870_186 }));
+        }
+        assert_eq!(gpu.submit_retry_count, 0);
+        assert_eq!(gpu.pending_ib_count(), 1);
+        assert_eq!(gpu.transport().wire.live_bo_count(), 1);
+        gpu.transport_mut().early_timeouts = 0;
+        assert!(gpu.wait(first, 1_000_000).unwrap());
+        gpu.retire(first).unwrap();
+    }
+}
+
+#[test]
+fn failed_submit_wait_or_context_loss_only_unwinds_the_new_job() {
+    for op in [method::SUBMIT, method::WAIT_FENCE, method::GET_STATUS] {
+        let mut gpu = XnuAdrenoBackend::new(Client::new(), 1).unwrap();
+        let first = gpu.submit_ibs(&[NOP], None, 0).unwrap();
+        let c = gpu.transport_mut();
+        if op != method::SUBMIT { c.busy = 1; }
+        if op == method::GET_STATUS { c.wire.faults += 1; } else { c.wire.fail_method = Some(op); }
+        let err = gpu.submit_ibs(&[NOP], None, 5_000_000_000).unwrap_err();
+        if op == method::GET_STATUS {
+            assert!(matches!(err, XnuAdrenoError::GpuFault { .. }));
+        } else {
+            assert!(matches!(err, XnuAdrenoError::IoKitError { method, .. } if method == op));
+        }
+        assert_eq!(gpu.submit_retry_count, 0);
+        assert_eq!(gpu.pending_ib_count(), 1);
+        assert_eq!(gpu.transport().wire.live_bo_count(), 1);
+        assert_eq!(gpu.free_iova_bytes(), 4096);
+        gpu.transport_mut().wire.fail_method = None;
+        gpu.retire(first).unwrap();
+    }
+}
+
+#[test]
+fn destroy_resumes_at_the_failed_step_and_reclaims_the_address_only_after_free() {
+    let mut gpu = XnuAdrenoBackend::new(Client::new(), 1).unwrap();
+    let req = ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16, size_bytes: 4096, align_bytes: 4096,
+        layout: ImageLayout::Linear as u16, pixel_format: 0, width: 4096, height: 1, stride_bytes: 4096,
+        visibility: ResourceRegistry::default_visibility_for(CoherencyMode::NonCoherent, false),
+        external_handle: None,
+    };
+    let token = gpu.allocate_or_import(&req).unwrap().token;
+    let calls = gpu.transport().calls.clone();
+    calls.lock().unwrap().clear();
+    gpu.transport_mut().reject_view_unmap = true;
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { status: -1, .. })));
+    assert!(gpu.bo_cpu_ptr(token).is_some());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().reject_view_unmap = false;
+    gpu.transport_mut().wire.fail_method = Some(method::BO_CPU_UNMAP);
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { method: method::BO_CPU_UNMAP, .. })));
+    assert!(gpu.bo_cpu_ptr(token).is_none());
+    assert_eq!(gpu.transport().wire.live_cpu_token_count(), 1);
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().wire.fail_method = Some(method::BO_FREE);
+    assert!(matches!(gpu.free_bo(token), Err(XnuAdrenoError::IoKitError { method: method::BO_FREE, .. })));
+    assert_eq!(gpu.transport().wire.live_cpu_token_count(), 0);
+    assert_eq!(gpu.transport().wire.live_bo_count(), 1);
+    assert_eq!(gpu.free_iova_bytes(), 4096);
+
+    gpu.transport_mut().wire.fail_method = None;
+    gpu.free_bo(token).unwrap();
+    assert_eq!(gpu.transport().view_unmaps, 2);
+    assert_eq!(*calls.lock().unwrap(), [method::BO_CPU_UNMAP, method::BO_CPU_UNMAP, method::BO_FREE, method::BO_FREE]);
+    assert_eq!(gpu.transport().wire.live_bo_count(), 0);
+    assert_eq!(gpu.free_iova_bytes(), 8192);
 }
 
 #[test]
