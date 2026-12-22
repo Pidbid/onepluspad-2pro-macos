@@ -22,7 +22,10 @@ extern "C" {volatile uint64_t native_adreno_import_diag[10];}
  * 1 alive, 2 released, 3 free refused, 4 scanout. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
 /* Per ABI method (1..16): [0] calls, [1] calls that returned non-zero, [2] last status. */
-extern "C" {volatile uint32_t native_adreno_method_stats[20][3];}
+/* Stage 1: method 20 (GetSurfaceGen) is now a declared ABI method, so the
+ * stats table must cover indices 0..20. The old [20] would have written past
+ * the end once a Route 3 client called method 20. */
+extern "C" {volatile uint32_t native_adreno_method_stats[21][3];}
 /* Why BoMap fails: up to five distinct statuses with their counts, then the last failed request's iova page and handle. */
 extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
 /* {count, last size KiB, last end MiB} of the mappings that fell outside each client window (one row per submit range, which is the
@@ -709,11 +712,15 @@ IOReturn NativeAdrenoUserClient::validateWaitFence(uint64_t fence) const
     return submit_->issued(fence)?kIOReturnSuccess:kIOReturnBadArgument;
 }
 IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
-    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *)
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+{return submitScoped(request,nullptr,reply,clock);}
+IOReturn NativeAdrenoUserClient::submitScoped(const NativeAdrenoAbiSubmit *request,const NativeAdrenoVmScope *scope,
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
 {
 #ifdef ADRENO830_MACOS
     submit_refusal_={};submit_refusal_.index=UINT32_MAX;
 #endif
+    (void)clock;  /* Wait fences are ordered on the ring. */
     if(!request || !reply)return SUBMIT_REFUSE(Other,kIOReturnBadArgument,0);
 #ifdef ADRENO830_MACOS
     submit_refusal_.count=request->buffer_count;
@@ -747,7 +754,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 #ifdef ADRENO830_MACOS
         ,&refused
 #endif
-        ,status_);
+        ,status_,scope);
     if(status==NativeAdrenoSubmitRetry)retry_fence_=retry;
 #ifdef ADRENO830_MACOS
     if(status) {
@@ -762,6 +769,48 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
     if(status)return status;
     reply->fence=fence;
     return kIOReturnSuccess;
+}
+/* Route 3 (stage 1.3): method 19, a submission that also names every BO it touches. The base is method 5's request, so the
+ * submission itself is submit()'s; what the manifest adds is (a) the accesses' BOs held with the IB buffers for the fence's life and
+ * (b) the pre-submission maintenance narrowed to the ranges listed, when the COMPLETE bit says nothing is missing. The accesses are
+ * resolved and validated here, before any reference is taken, so a bad entry costs a refusal and no state. cpu_tag is carried by the
+ * ABI and accepted, but this VM has no CPU-generation skip yet (stage 1.4b): a tag changes nothing today. */
+IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManifest *request,
+    NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+{
+#ifdef ADRENO830_MACOS
+    submit_refusal_={};submit_refusal_.index=UINT32_MAX;
+#endif
+    if(!request || !reply)return kIOReturnBadArgument;
+    reply->fence=0;retry_fence_=0;
+    if(!open_)return kIOReturnNotReady;
+    /* Only the flags this kernel understands; a manifest that does not claim to be one is a malformed method 19. */
+    static_assert(uint32_t(NativeAdrenoVmScopeMaxEntries)==uint32_t(NativeAdrenoAbiMaxManifestLegacyAccesses));
+    const bool tagged=(request->manifest_flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
+    const size_t stride=tagged?sizeof(NativeAdrenoAbiSubmitAccess):sizeof(NativeAdrenoAbiSubmitAccessLegacy);
+    const uint32_t limit=tagged?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses;
+    if((request->manifest_flags&~NativeAdrenoManifestFlagKnownMask) || !(request->manifest_flags&NativeAdrenoManifestFlagHasManifest) ||
+        request->access_count>limit)return kIOReturnBadArgument;
+    for(uint32_t i=0;i<request->access_count;++i) {
+        /* Both layouts share the first 16 bytes. Never fetch cpu_tag on an untagged record. */
+        NativeAdrenoAbiSubmitAccessLegacy access{};
+        memcpy(&access,reinterpret_cast<const uint8_t *>(request->accesses)+i*stride,sizeof access);
+        const uint32_t pages=access.pages_and_flags&NativeAdrenoAccessPageCountMask;
+        const uint8_t kind=uint8_t((access.pages_and_flags>>30)&3u);
+        if(!access.handle || !pages || !kind)return kIOReturnBadArgument;
+        if(access.pages_and_flags&~(NativeAdrenoAccessPageCountMask|NativeAdrenoAccessFlagRead|NativeAdrenoAccessFlagWrite))
+            return kIOReturnBadArgument;
+        const Entry *entry=find(access.handle);
+        if(!entry || !entry->mapped_state)return kIOReturnBadArgument;
+        const uint64_t offset=uint64_t(access.offset_pages)<<12,bytes=uint64_t(pages)<<12;
+        if(offset>entry->memory.bytes() || bytes>entry->memory.bytes()-offset)return kIOReturnBadArgument;
+        manifest_entries_[i]={entry->mapped,offset,bytes,kind};
+    }
+    manifest_scope_.entries=manifest_entries_;
+    manifest_scope_.count=request->access_count;
+    manifest_scope_.complete=(request->manifest_flags&NativeAdrenoManifestFlagComplete)!=0;
+    manifest_scope_.has_cpu_tags=(request->manifest_flags&NativeAdrenoManifestFlagHasCpuTags)!=0;
+    return submitScoped(&request->base,&manifest_scope_,reply,clock);
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {
@@ -801,6 +850,27 @@ IOReturn NativeAdrenoUserClient::attachStatus(const NativeAdrenoStatus *status)
     status_=status;
     return kIOReturnSuccess;
 }
+/* One FIFO ring, no priority scheduler. The plugin treats this as a hint.
+ * Never acknowledge a scheduling change that did not happen. */
+IOReturn NativeAdrenoUserClient::setPriority(uint32_t foreground,uint32_t background)
+{
+    if(!open_)return kIOReturnNotReady;
+    if(foreground>5 || background>5 || foreground==3)return kIOReturnBadArgument;
+    return kIOReturnUnsupported;
+}
+
+/* Route 3 method 18: a bounded diagnostic note. The request is size-checked by
+ * inputSize(); copy only the declared words so an oversized count cannot run
+ * past the record. kind 1 = pass, 2 = pipeline; other kinds are ignored. */
+IOReturn NativeAdrenoUserClient::note(const NativeAdrenoAbiNote *request)
+{
+    if(!request)return kIOReturnBadArgument;
+    if(!open_)return kIOReturnNotReady;
+    if(request->count>NativeAdrenoAbiNoteWords)return kIOReturnBadArgument;
+    if(request->kind!=1 && request->kind!=2)return kIOReturnBadArgument;
+    return kIOReturnSuccess;
+}
+
 IOReturn NativeAdrenoUserClient::status(NativeAdrenoAbiStatus *reply)
 {
     if(!reply)return kIOReturnBadArgument;*reply={};
@@ -829,6 +899,13 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
     case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMap);
     case NativeAdrenoMethodBoCpuUnmap:return sizeof(NativeAdrenoAbiBoCpuUnmap);
     case NativeAdrenoMethodWaitFence:return sizeof(NativeAdrenoAbiWaitFence);
+    /* Route 3 methods (stage 1). 17 has two u32 values; 18 is a variable-word
+     * note capped at 4 + 30*4 bytes; 19 is the fixed 4080 B record; 20 is an
+     * 8 B query. */
+    case NativeAdrenoMethodSetPriority:return 8;
+    case NativeAdrenoMethodNote:return sizeof(NativeAdrenoAbiNote);
+    case NativeAdrenoMethodSubmitManifest:return sizeof(NativeAdrenoAbiSubmitManifest);
+    case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenQuery);
     default:return SIZE_MAX;
     }
 }
@@ -851,6 +928,10 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
     case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMapReply);
     case NativeAdrenoMethodBoCpuUnmap:return 0;
     case NativeAdrenoMethodBoImport:return sizeof(NativeAdrenoAbiBoAllocReply);
+    case NativeAdrenoMethodSetPriority:return 0;
+    case NativeAdrenoMethodNote:return 0;
+    case NativeAdrenoMethodSubmitManifest:return sizeof(NativeAdrenoAbiSubmitReply);
+    case NativeAdrenoMethodGetSurfaceGen:return sizeof(NativeAdrenoAbiSurfaceGenReply);
     default:return SIZE_MAX;
     }
 }
@@ -978,9 +1059,36 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         if(!status)memcpy(output,&reply,sizeof(reply));
         break;
     }
+    /* Route 3 methods, stage 1. 17 rejects priority changes on a single ring, 18 validates a bounded note, 19 is
+     * method 5's submission plus a resolved access manifest. 20 (GetSurfaceGen) still returns unsupported: it needs the per-BO surface
+     * generation the paged VM does not track, so a client must not rely on it (Params.flags negotiation, stage 1.4b). */
+    case NativeAdrenoMethodSetPriority: {
+        uint32_t request[2]={};
+        memcpy(request,input,sizeof(request));
+        status=setPriority(request[0],request[1]);
+        break;
+    }
+    case NativeAdrenoMethodNote: {
+        NativeAdrenoAbiNote request{};
+        memcpy(&request,input,sizeof(request));
+        status=note(&request);
+        break;
+    }
+    case NativeAdrenoMethodSubmitManifest: {
+        /* The 4080-byte record stays where the caller's copy is: only the resolved entries and the scope are kept, so a client does
+         * not pay 4 KiB of this connection's memory for a field it never reads back. */
+        const auto *request=static_cast<const NativeAdrenoAbiSubmitManifest *>(input);
+        NativeAdrenoAbiSubmitReply reply{};
+        status=submitManifest(request,&reply,clock);
+        if(!status)memcpy(output,&reply,sizeof(reply));
+        break;
+    }
+    case NativeAdrenoMethodGetSurfaceGen:
+        status=kIOReturnUnsupported;
+        break;
     default:return kIOReturnUnsupported;
     }
-    if(method<20) {
+    if(method<21) {
         native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
         if(status)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
         native_adreno_method_stats[method][2]=(uint32_t)status;

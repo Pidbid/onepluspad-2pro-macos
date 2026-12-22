@@ -192,4 +192,5 @@ static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
 #endif
+#include "../native-metal/NativeMetalABI.h"
 #endif

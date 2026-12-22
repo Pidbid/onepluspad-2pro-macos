@@ -119,6 +119,15 @@ static void complete(uint32_t fence,uint32_t rptr)
 {
     fencemem[1]=fence;fencemem[0]=rptr;
 }
+/* After the last submit detach, while this case still owns both software peers. */
+static void release(Path &p)
+{
+    if(p.ring.outstanding())CHECK(p.ring.wait(fencemem[1],&ringclock,0,nullptr)==NativeAdrenoRingFenceComplete);
+    CHECK(!p.ring.detach());
+    CHECK(!p.vm.unmap(p.handle) && !p.object.release());
+    CHECK(!p.vm.detach() && !p.tables.retireAfterQuiescence() && !p.tables.release());
+    CHECK(fixture.live.empty() && fixture.metadata.empty());
+}
 static NativeAdrenoSubmitBuffer many[NativeAdrenoSubmitMaxBuffers];
 int main()
 {
@@ -160,6 +169,7 @@ int main()
         complete(3,cp.regs[0x0807]);
         CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* Refusals precede references, ring bytes and WPTR updates. */
@@ -191,6 +201,7 @@ int main()
         complete(1,cp.regs[0x0807]);
         CHECK(p.submit.wait(1,&ringclock,100)==kIOReturnSuccess && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* Job slots (ARCHITECTURE 5.4): 44, one reserved per client range (thirty-two, the publish shell's connection slots); the render
@@ -228,6 +239,7 @@ int main()
         complete(fence,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* Ring room (ARCHITECTURE 5.4): the ring full for a caller with work in flight is Busy; for a caller with nothing in flight it
@@ -274,6 +286,7 @@ int main()
         complete(15,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* Teardown waits poll with the clock's idle hook between zero-timeout checks: a range's own jobs only. */
@@ -291,6 +304,7 @@ int main()
         complete(2,cp.regs[0x0807]);
         CHECK(p.submit.waitRange(8,8,&ringclock,0)==kIOReturnSuccess && p.submit.outstanding()==0);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* M10 recovery: halt snapshots the ranges with work in flight under the ring lock and stops new submissions (Busy for a range
@@ -316,6 +330,7 @@ int main()
         complete(3,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* The hang's culprit (2026-10-30): halt names the range of the job the CP stands in, the lowest fence past the completed one, whatever
@@ -336,6 +351,7 @@ int main()
         CHECK(p.submit.halt(&ranges,&oldest)==kIOReturnSuccess && ranges==0 && oldest==UINT32_MAX);
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* A poisoned object retires nothing at the halt: the jobs the CP already passed and the poisoned commit's job (fence 0, never
@@ -354,6 +370,7 @@ int main()
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess && ranges==(1u<<4|1u<<3|1u<<2));
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* The same with a job still in flight after the completed fence: the CP stands in that one, whatever was passed or poisoned. */
@@ -371,6 +388,7 @@ int main()
         CHECK(p.ring.recover(&last)==kIOReturnSuccess && p.submit.recover(&ranges)==kIOReturnSuccess);
         p.submit.resume();
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
 #ifdef ADRENO830_MACOS
@@ -388,6 +406,7 @@ int main()
               ranges==(NativeAdrenoRangeBit(63)|NativeAdrenoRangeBit(32)) && q.submit.outstanding()==0);
         q.submit.resume();
         CHECK(q.submit.detach()==kIOReturnSuccess);   /* not counted: the PASS line is the upstream pass's too */
+        release(q);
     }
 #endif
     /* A commit that poisons the ring retains every reference and disables execbuf until recover(). */
@@ -410,6 +429,7 @@ int main()
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
         complete(1,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* The M10 lock hooks: every public method holds Ring around its body; the Memory lock is never taken by the submit object. */
@@ -433,6 +453,7 @@ int main()
         {NativeAdrenoSubmitGuard guard(&p.submit,NativeAdrenoSubmitLockMemory);CHECK(depth[1]==1);}
         CHECK(!depth[0] && !depth[1] && deepest==1);
         CHECK(p.submit.attachLocks(nullptr)==kIOReturnSuccess && p.submit.detach()==kIOReturnSuccess);
+        release(p);
         ++cases;
     }
     /* A refused attach leaves both peers untouched. */
@@ -493,6 +514,7 @@ int main()
         CHECK(p.submit.attach(&p.vm,&p.ring)==kIOReturnSuccess);
         CHECK(p.submit.rangesInFlight(68,69,&ranges)==kIOReturnUnsupported && ranges==0);
         CHECK(p.submit.detach()==kIOReturnSuccess);
+        release(p);
         NativeAdrenoSubmit idle;
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;

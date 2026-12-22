@@ -1263,6 +1263,12 @@ bool gpuMemPagedArg()
   if (!PE_parse_boot_argn("sm8750-gpu-mem", value, sizeof value - 1)) return false;
   return !strncmp(value, "paged", sizeof value);
 }
+bool gpuMaintScopedArg()
+{
+  char value[16] = {};
+  if (!PE_parse_boot_arg_str("sm8750-gpu-maint", value, sizeof value)) return false;
+  return !strncmp(value, "scoped", sizeof value);
+}
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -1901,6 +1907,7 @@ IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
                    capMib ? capMib : sm8750_a830_paged_cap_default(max_mem), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("sm8750-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("sm8750-gpu-pt-audit", 0), __ATOMIC_RELEASE);
+  __atomic_store_n(&native_adreno_vm_scoped, gpuMaintScopedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
     uint32_t workers = bootArg("sm8750-gpu-wire-workers", 0);
     if (workers > NativeAdrenoWireMaxWorkers) workers = NativeAdrenoWireMaxWorkers;

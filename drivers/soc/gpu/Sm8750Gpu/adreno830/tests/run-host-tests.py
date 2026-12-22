@@ -53,14 +53,14 @@ KNOWN = {
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
         'PASS: 22 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
-        'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
-        'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
-        'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
-        'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384 and the '
-        'render server\'s reserve (mapping records, table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
+        'CPU wait), per-connection faults with FAR attribution, largest free window, reserved slots, per-slot capacities, '
+        'per-name hang counters, device-loss refusal, capacity 256..16384 and the render server\'s reserve (mapping records, '
+        'table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
         'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
-        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object', 'M7/M9/M10'),
+        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, method 19\'s manifest submission (a COMPLETE '
+        'access list is accepted and its BOs held with the IB buffers; 7 malformed records and an out-of-range access are refused '
+        'before any reference), teardown past a refused object', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '
@@ -145,7 +145,7 @@ class Runner:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "XnuMemoryFixture.h"\n')
         (includes / 'kern/clock.h').write_text('#include "Adreno830HostClock.h"\n')
-        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include'] + (['-DADRENO830_MACOS'] if args.macos else [])
+        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include', '-I', ROOT.parents[3] / 'common' / 'include', '-I', ROOT.parents[3] / 'common' / 'scm'] + (['-DADRENO830_MACOS'] if args.macos else [])
         self.objects = {}
 
     def host_objects(self, kinds, flags):
@@ -297,6 +297,8 @@ def main():
             print(f'  ({name}: {note})')
         if name != 'test_sha256':
             runner.check(name, binary, expected)
+            if name in ('test_a830fence', 'test_p1vm', 'test_poolbypass'):
+                runner.check(name, binary, None, arguments=('--route3',), label=name + ' (Route 3)')
             continue
         runner.check(name, binary, 'PASS: 4 FIPS vectors; no firmware path supplied', label='test_sha256 (vectors)')
         if not args.firmware:

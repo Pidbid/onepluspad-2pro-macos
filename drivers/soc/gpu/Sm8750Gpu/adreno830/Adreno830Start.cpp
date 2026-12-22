@@ -206,7 +206,18 @@ void qmpGive()
 }
 }
 namespace {
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+/* One-time heap allocation (same reason as cmdDbHeap below): k27 places a native kext's __DATA
+ * in the collection's __DATA gaps; moving the ~259 KiB Adreno830Device out of __bss lets both
+ * Sm8750Gpu and Sm8750Wifi fit in the stock gaps with zero kernel-collection layout hacks. */
+Adreno830Device *g830Heap;
+bool g830Started;
+static inline bool g830Ready() {return __atomic_load_n(&g830Heap,__ATOMIC_ACQUIRE)!=nullptr;}
+#define g830 (*g830Heap)
+#else
 Adreno830Device g830;
+static inline bool g830Ready() {return true;}
+#endif
 /* UniXNU-piano (2026-11-23, GPU-PAGED P1, NativeAdrenoVm.h): the GPU VM's mode and limits, set by the board before S3. */
 extern "C" {volatile uint32_t native_adreno_gpu_mem_paged,native_adreno_gpu_mem_cap_mib,native_adreno_gpu_mem_reserve_mib,
     native_adreno_gpu_pt_audit_s;}
@@ -2920,10 +2931,21 @@ IOReturn runStages(const Adreno830Board *board)
 /* ===== Entry and accessors =========================================================================================== */
 extern "C" IOReturn adreno830_start(const Adreno830Board *board)
 {
-    if(__atomic_exchange_n(&g830.started,true,__ATOMIC_ACQ_REL))return kIOReturnBusy;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    if(__atomic_exchange_n(&g830Started,true,__ATOMIC_ACQ_REL))return kIOReturnBusy;
+    if(!g830Heap) {
+        Adreno830Device *dev=new Adreno830Device();
+        if(!dev) {
+            __atomic_store_n(&g830Started,false,__ATOMIC_RELEASE);
+            return kIOReturnNoMemory;
+        }
+        __atomic_store_n(&g830Heap,dev,__ATOMIC_RELEASE);
+    }
+    g830.started=true;
     if(!cmdDbHeap)cmdDbHeap=IONewZeroData(Sm8750CmdDb,1);
     if(!cmdDbHeap)return kIOReturnNoMemory;
+#else
+    if(__atomic_exchange_n(&g830.started,true,__ATOMIC_ACQ_REL))return kIOReturnBusy;
 #endif
     g830.board=board;g830.started_us=nowUs();
     adreno830_status_reset();
@@ -2944,27 +2966,27 @@ extern "C" IOReturn adreno830_start(const Adreno830Board *board)
 }
 
 const Adreno830Os *adreno830_os(void) {return osTable;}
-const Adreno830Mmio *adreno830_window(unsigned id) {return id<A830WinCount?&g830.win[id]:nullptr;}
-const Adreno830Board *adreno830_board(void) {return g830.board;}
+const Adreno830Mmio *adreno830_window(unsigned id) {return g830Ready() && id<A830WinCount?&g830.win[id]:nullptr;}
+const Adreno830Board *adreno830_board(void) {return g830Ready()?g830.board:nullptr;}
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
 const Sm8750CmdDb *adreno830_cmd_db(void) {return cmdDbHeap && cmdDbSnapshot.bytes?&cmdDbSnapshot:nullptr;}
 #else
 const Sm8750CmdDb *adreno830_cmd_db(void) {return cmdDbSnapshot.bytes?&cmdDbSnapshot:nullptr;}
 #endif
-const Sm8750RpmhResources *adreno830_rpmh_resources(void) {return g830.rpmh.gfx.present?&g830.rpmh:nullptr;}
-const Sm8750SocInfo *adreno830_soc_info(void) {return g830.soc.id?&g830.soc:nullptr;}
-const Sm8750GpuLevelTable *adreno830_levels(void) {return g830.levels.count?&g830.levels:nullptr;}
-const Sm8750RpmhIo *adreno830_drv2_io(void) {return g830.drv2_io.read?&g830.drv2_io:nullptr;}
-Sm8750RpmhHost *adreno830_rpmh_host(void) {return g830.host.drv2?&g830.host:nullptr;}
-const Sm8750GpuPowerIo *adreno830_power_io(void) {return g830.power_io.read32?&g830.power_io:nullptr;}
-Sm8750Scm *adreno830_scm(void) {return g830.scm.ops?&g830.scm:nullptr;}
+const Sm8750RpmhResources *adreno830_rpmh_resources(void) {return g830Ready() && g830.rpmh.gfx.present?&g830.rpmh:nullptr;}
+const Sm8750SocInfo *adreno830_soc_info(void) {return g830Ready() && g830.soc.id?&g830.soc:nullptr;}
+const Sm8750GpuLevelTable *adreno830_levels(void) {return g830Ready() && g830.levels.count?&g830.levels:nullptr;}
+const Sm8750RpmhIo *adreno830_drv2_io(void) {return g830Ready() && g830.drv2_io.read?&g830.drv2_io:nullptr;}
+Sm8750RpmhHost *adreno830_rpmh_host(void) {return g830Ready() && g830.host.drv2?&g830.host:nullptr;}
+const Sm8750GpuPowerIo *adreno830_power_io(void) {return g830Ready() && g830.power_io.read32?&g830.power_io:nullptr;}
+Sm8750Scm *adreno830_scm(void) {return g830Ready() && g830.scm.ops?&g830.scm:nullptr;}
 uint32_t adreno830_ddr_kbps(unsigned level)
 {
-    const Adreno830Board *b=g830.board;
+    const Adreno830Board *b=g830Ready()?g830.board:nullptr;
     return b && b->ddr_kbps && level<b->ddr_levels?b->ddr_kbps[level]:0;
 }
-const Adreno830Failure *adreno830_last_failure(void) {return &g830.failure;}
-bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
+const Adreno830Failure *adreno830_last_failure(void) {static const Adreno830Failure empty{};return g830Ready()?&g830.failure:&empty;}
+bool adreno830_running(void) {return g830Ready() && __atomic_load_n(&g830.running,__ATOMIC_ACQUIRE);}
 
 #ifdef ADRENO830_MACOS
 /* ===== UniXNU-piano: the system suspend (A830Suspend.h, sm8750-gpu-suspend=1) ================================================= */
@@ -2986,6 +3008,7 @@ void reportVotes(A830SuspendReport *r,bool after)
 
 extern "C" IOReturn adreno830_fence_wait(uint32_t fence,uint64_t deadline_abs)
 {
+    if(!g830Ready())return kIOReturnNotReady;
     /* Through a recovery: the replay completes the fence, or the skipped job counts as completed; only a loss ends it early. */
     const IOReturn r=g830.fence.wait(fence,deadline_abs?deadline_abs:UINT64_MAX,nullptr,nullptr,nullptr);
     return r==kA830NotResponding?kIOReturnNotResponding:r;
@@ -2997,7 +3020,7 @@ extern "C" int32_t adreno830_suspend_gpu(A830SuspendReport *report)
     A830SuspendReport local{};
     A830SuspendReport *r=report?report:&local;
     *r=A830SuspendReport{};
-    if(!g830.power_bound || !adreno830_running()) {r->result=kIOReturnNotReady;return r->result;}
+    if(!g830Ready() || !g830.power_bound || !adreno830_running()) {r->result=kIOReturnNotReady;return r->result;}
     const uint64_t begin=nowUs();
     A830PowerState::SuspendInfo info{};
     IOReturn result;
@@ -3027,6 +3050,7 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     A830SuspendReport local{};
     A830SuspendReport *r=report?report:&local;
     *r=A830SuspendReport{};
+    if(!g830Ready()) {r->result=kIOReturnNotReady;return r->result;}
     Sm8750RpmhHost &h=g830.host;
     if(!config || !g830.power_bound || !h.drv2 || !h.res || !g830.power_state.suspended()) {r->result=kIOReturnNotReady;return r->result;}
     HostVotes votes;
@@ -3063,6 +3087,7 @@ extern "C" int32_t adreno830_resume_votes(A830SuspendReport *report)
     A830SuspendReport local{};
     A830SuspendReport *r=report?report:&local;
     *r=A830SuspendReport{};
+    if(!g830Ready()) {r->result=kIOReturnNotReady;return r->result;}
     Sm8750RpmhHost &h=g830.host;
     if(!gSaved.valid) {reportVotes(r,false);reportVotes(r,true);return kIOReturnSuccess;}
     HostVotes votes;
@@ -3083,7 +3108,7 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     A830SuspendReport local{};
     A830SuspendReport *r=report?report:&local;
     *r=A830SuspendReport{};
-    if(!g830.power_bound) {r->result=kIOReturnNotReady;return r->result;}
+    if(!g830Ready() || !g830.power_bound) {r->result=kIOReturnNotReady;return r->result;}
     uint32_t us=0;
     r->result=g830.power_state.resume(wake,&us);
     r->wakeUs=us;
@@ -3096,7 +3121,7 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
 extern "C" void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown)
 {
     A830SuspendReport r{};
-    reportVotes(&r,true);
+    if(g830Ready())reportVotes(&r,true);
     if(ddrKbps)*ddrKbps=r.ddrAfter;
     if(cxVlvl)*cxVlvl=r.cxAfter;
     if(mxVlvl)*mxVlvl=r.mxAfter;
@@ -3104,7 +3129,7 @@ extern "C" void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t
 }
 extern "C" const A830RsccSnap *adreno830_last_rscc_snap(void)
 {
-    if(!g830.power_bound)return nullptr;
+    if(!g830Ready() || !g830.power_bound)return nullptr;
     const A830RsccSnap &s=g830.power_state.lastRsccSnap();
     return s.valid?&s:nullptr;
 }
@@ -3129,12 +3154,13 @@ Adreno830Device *adreno830_device_for_test(void) {return &g830;}
 
 extern "C" uint32_t erhai_gpu_max_mhz(void)
 {
-    return g830.oppMax.mhz();
+    return g830Ready()?g830.oppMax.mhz():0;
 }
 /* The fused bin's GPU levels in kHz, lowest first, up to erhai_gpu_max_mhz (the thermal cooling states). Returns how many (at most
  * capacity written); 0 before S0 selected the table. Lock-free. */
 extern "C" uint32_t erhai_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
 {
+    if(!g830Ready())return 0;
     const uint32_t top=erhai_gpu_max_mhz()*1000u;
     uint32_t n=0;
     for(uint32_t i=0;top && i<g830.votes.levels;++i)
@@ -3151,12 +3177,13 @@ extern "C" uint32_t erhai_gpu_irq_control(int value)
 }
 extern "C" uint32_t erhai_gpu_irq_active(void)
 {
-    return g830.irq.attached() && !g830.irq.off() && !g830.irq.polled();
+    return g830Ready() && g830.irq.attached() && !g830.irq.off() && !g830.irq.polled();
 }
 
 extern "C" uint64_t erhai_gpu_fence_irq_wakes(void);
 extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
 {
+    if(!g830Ready())return 0;
     switch(which) {
     case 0:return g830.irq.attached();
     case 1:return g830.irq.off();
@@ -3173,7 +3200,7 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
 extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
 {
     uint32_t rpmh=0xFFu,gx=0x3u;
-    if(g830.power_state.accessBegin(false)) {
+    if(g830Ready() && g830.power_state.accessBegin(false)) {
         rpmh=powerWinRead(nullptr,A830PowerWinGmu,A830_GMU_REG_BYTE(A8XX_GMUCX_RPMH_POWER_STATE));
         gx=powerWinRead(nullptr,A830PowerWinGmu,A830_GMU_REG_BYTE(A8XX_GMUCX_GFX_PWR_CLK_STATUS));
         g830.power_state.accessEnd(false);

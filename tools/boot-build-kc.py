@@ -94,6 +94,7 @@ USERLAND_BOOT_PREFIXES = (
     "bt_pcie_srs",
     "bt-transport-override",
     "sm8750-usb-shell",
+    "sm8750-gpu-maint",
 )
 
 

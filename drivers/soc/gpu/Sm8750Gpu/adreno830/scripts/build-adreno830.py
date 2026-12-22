@@ -55,6 +55,9 @@ PLATFORM = ['platform/sm8750/Sm8750GpuPower.c', 'platform/sm8750/Sm8750Rpmh.c', 
 EXCLUDED = {
     'NativeAdrenoClient.cpp': 'host-only user-space client of the ABI tests',
     'NativeAdrenoBoard.cpp': 'host-only FDT parser of the ABI tests',
+    # Route 3 stage 1.5: the A6XX/A7XX CP context switch/keepalive register offsets are not verified on A830 (a8xx_gen1).
+    # The module is host-tested and staged here; move it to INHERITED only after a device register probe, never by default.
+    'NativeAdrenoPreempt.cpp': 'Route 3 preempt module staged for host tests; A830 register offsets unverified',
 }
 # The warning policy of the UniXNU reference drivers (build-arm-driver.py, ARCHITECTURE 7.1.2). Apple clang 21 (Xcode 27)
 # turns sign conversion and 64-to-32 shortening on by default under -mkernel; the policy predates that, so both stay off

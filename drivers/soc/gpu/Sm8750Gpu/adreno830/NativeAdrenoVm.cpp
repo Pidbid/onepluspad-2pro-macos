@@ -809,6 +809,97 @@ IOReturn NativeAdrenoVm::acquireImported()
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;
     return kIOReturnSuccess;
 }
+/* UniXNU-piano (stage 1.4, Route 3 method 19): scoped submission maintenance (the scope's contract is in NativeAdrenoVm.h). The
+ * whole-list passes above stay the default; these two only narrow a pass a COMPLETE manifest already describes. */
+extern "C" {volatile uint32_t native_adreno_vm_scoped;volatile uint32_t native_adreno_vm_scope[4];}
+bool NativeAdrenoVm::scopedMaintenance() {return __atomic_load_n(&native_adreno_vm_scoped,__ATOMIC_ACQUIRE)!=0;}
+/* The union of one mapping's entries, page aligned and clamped to the BO: false when the manifest names none of them. An entry
+ * with no bytes is ignored (the ABI's page_count of 0 is refused at method 19, never here). */
+static bool scopeRange(const NativeAdrenoVmScope &scope,uint64_t handle,uint64_t bo_bytes,uint64_t *lo,uint64_t *hi)
+{
+    uint64_t min=UINT64_MAX,max=0;
+    for(uint32_t i=0;i<scope.count;++i) {
+        const NativeAdrenoVmScopeEntry &e=scope.entries[i];
+        if(e.handle!=handle || !e.bytes || e.offset>=bo_bytes)continue;
+        const uint64_t l=e.offset&~UINT64_C(4095);
+        uint64_t span=e.bytes;
+        if(span>bo_bytes-e.offset)span=bo_bytes-e.offset;
+        uint64_t h=(e.offset+span+4095)&~UINT64_C(4095);
+        if(h>bo_bytes)h=bo_bytes;
+        if(l<min)min=l;
+        if(h>max)max=h;
+    }
+    if(min>=max)return false;
+    *lo=min;*hi=max;return true;
+}
+/* A scope that may narrow a pass: the gate on, the manifest's COMPLETE bit, and at least one entry within the ABI's cap. Every
+ * other shape is the whole-list pass, counted as a fallback. */
+static bool scopedScope(const NativeAdrenoVmScope *scope)
+{
+    return scope && scope->entries && scope->complete && scope->count && scope->count<=NativeAdrenoVmScopeMaxEntries &&
+        NativeAdrenoVm::scopedMaintenance();
+}
+IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoVmScope *scope)
+{
+    if(!scopedScope(scope)) {
+        native_adreno_vm_scope[3]=native_adreno_vm_scope[3]+1;
+        return cleanForSubmission();
+    }
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    native_adreno_vm_scope[0]=native_adreno_vm_scope[0]+1;
+    native_adreno_vm_scope[1]=native_adreno_vm_scope[1]+scope->count;
+    uint64_t visited=0,p0b_spans=0;
+    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
+        const Mapping &m=mappings_[slot];
+        ++visited;
+        uint64_t lo=0,hi=0;
+        if(!scopeRange(*scope,m.handle,m.memory->bytes(),&lo,&hi)) {
+            native_adreno_vm_scope[2]=native_adreno_vm_scope[2]+1;
+            continue;
+        }
+        if(m.memory->publishForDevice(size_t(lo),size_t(hi-lo),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
+        p0b_spans+=m.memory->spanCount();
+    }
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[0],1);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[1],visited);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_submit[2],p0b_spans);
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::acquireImportedScoped(const NativeAdrenoVmScope *scope)
+{
+    if(!scopedScope(scope)) {
+        native_adreno_vm_scope[3]=native_adreno_vm_scope[3]+1;
+        return acquireImported();
+    }
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
+        const Mapping &m=mappings_[slot];
+        if(m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+        uint64_t lo=0,hi=0;
+        if(!scopeRange(*scope,m.handle,m.memory->bytes(),&lo,&hi))continue;
+        if(m.memory->acquireDeviceWrites(size_t(lo),size_t(hi-lo)))return fail(ArmSmmu4KIoError);
+    }
+    native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;
+    return kIOReturnSuccess;
+}
+bool NativeAdrenoVm::needsAcquireWork(const NativeAdrenoVmScope *scope) const
+{
+    if(!scopedScope(scope))return true;   /* the whole-list pass always runs */
+    if(!attached_)return false;
+    VM_LOCKED;
+    if(poisoned_)return true;             /* a poisoned VM refuses both, but the caller keeps its conservative order */
+    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
+        const Mapping &m=mappings_[slot];
+        if(m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+        uint64_t lo=0,hi=0;
+        if(scopeRange(*scope,m.handle,m.memory->bytes(),&lo,&hi))return true;
+    }
+    return false;
+}
 void NativeAdrenoVm::setFenceSource(const volatile uint32_t *completed)
 {
     lock();fence_=completed;unlock();
@@ -1794,6 +1885,15 @@ uint64_t NativeAdrenoVm::pagedLeaf(uint64_t iova) const
     uint64_t descriptor=0;
     return ArmSmmu4KPagedLookup(&pg_->space,iova,&descriptor)?0:descriptor;
 }
+#ifdef ADRENO830_HOST_TEST
+/* Only after the host model stops. The fixture owns the quarantined pages and metadata. */
+void NativeAdrenoVm::discardHostFixture()
+{
+    delete pg_;pg_=nullptr;
+    if(lock_) {lockFree(lock_);lock_=nullptr;}
+    if(grow_lock_) {growLockFree(grow_lock_);grow_lock_=nullptr;}
+}
+#endif
 IOReturn NativeAdrenoVm::releasePaged()
 {
     if(!paged_ || attached_ || objects_)return kIOReturnBusy;

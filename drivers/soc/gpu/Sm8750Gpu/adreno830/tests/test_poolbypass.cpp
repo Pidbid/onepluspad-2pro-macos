@@ -16,10 +16,12 @@
 #define CB 0x22000
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
+static std::vector<std::pair<void *,size_t>> invalidations;
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
     CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));
     CHECK(op==NativeAdrenoClean || op==NativeAdrenoCleanInvalidate || op==NativeAdrenoInvalidate);
+    if(op==NativeAdrenoInvalidate)invalidations.emplace_back(mapping,bytes);
     ++fixture.cache_calls;
     return fixture.cache_calls==fixture.cache_fail_call?kIOReturnIOError:kIOReturnSuccess;
 }
@@ -134,8 +136,103 @@ static std::string rowText(unsigned row)
     return line;
 }
 static bool has(const std::string &text,const char *part) {return text.find(part)!=std::string::npos;}
-int main()
+static int route3()
 {
+    CHECK(nativeMetalQueryFlags(5,false,true)==5);
+    CHECK(nativeMetalQueryFlags(5,true,false)==9);
+    CHECK(nativeMetalQueryFlags(5,true,true)==41);
+    NativeAdrenoMemory::setUnmappedUser(true);
+    Path p;CHECK(exposed(p)==kIOReturnSuccess);
+    uint32_t priority[2]={1,2};
+    CHECK(p.client.dispatch(17,priority,sizeof(priority),nullptr,0,&ringclock)==kIOReturnUnsupported);
+    priority[0]=3;
+    CHECK(p.client.dispatch(17,priority,sizeof(priority),nullptr,0,&ringclock)==kIOReturnBadArgument);
+    NativeAdrenoAbiBoAlloc alloc{4096,12,0};
+    NativeAdrenoAbiBoAllocReply a{},b{};
+    CHECK(!p.client.allocBo(&alloc,&a) && !p.client.allocBo(&alloc,&b));
+    NativeAdrenoAbiBoMapReply mapped{};
+    NativeAdrenoAbiBoMap ma{a.handle,Base,3,0,2,0},mb{b.handle,Base+4096,3,0,2,0};
+    CHECK(!p.client.mapBo(&ma,&mapped) && !p.client.mapBo(&mb,&mapped));
+    NativeAdrenoAbiSubmitManifest m{};
+    m.base.buffer_count=1;m.base.buffers[0]={a.handle,Base,2048};
+    NativeAdrenoAbiSubmitReply reply{};
+    auto submit=[&] {return p.client.dispatch(19,&m,sizeof(m),&reply,sizeof(reply),&ringclock);};
+    for(unsigned mode=0;mode<4;++mode) {
+        native_adreno_vm_scoped=mode>>1;
+        const bool tagged=mode&1;
+        m.manifest_flags=NativeAdrenoManifestFlagHasManifest|NativeAdrenoManifestFlagComplete;
+        if(tagged)m.manifest_flags|=NativeAdrenoManifestFlagHasCpuTags;
+        const unsigned limit=tagged?40:60;
+        m.access_count=limit+1;
+        CHECK(submit()==kIOReturnBadArgument);
+        m.access_count=limit;
+        auto *wire=reinterpret_cast<unsigned char *>(m.accesses);
+        for(unsigned i=0;i<limit;++i) {
+            NativeAdrenoAbiSubmitAccess e{i+1==limit?b.handle:a.handle,0,NativeAdrenoAccessFlagRead|1u,0};
+            const size_t stride=tagged?24:16;
+            memcpy(wire+i*stride,&e,stride);
+        }
+        /* The last record must be validated too, before taking any references. */
+        const size_t last=(limit-1)*(tagged?24:16);
+        uint64_t invalid=0;
+        memcpy(wire+last,&invalid,sizeof invalid);
+        CHECK(submit()==kIOReturnBadArgument);
+        memcpy(wire+last,&b.handle,sizeof b.handle);
+        CHECK(submit()==kIOReturnSuccess && reply.fence);
+        NativeAdrenoAbiBoFree freeB{b.handle};
+        CHECK(p.client.freeBo(&freeB)==kIOReturnBusy);
+        NativeAdrenoAbiWaitFence wait{reply.fence,0};
+        CHECK(p.client.waitFence(&wait,&ringclock)==kIOReturnTimeout);
+        CHECK(p.client.freeBo(&freeB)==kIOReturnBusy);
+        fencemem[1]=uint32_t(wait.fence);
+        CHECK(!p.client.waitFence(&wait,&ringclock) && !p.execbuf.outstanding());
+    }
+    /* The ring is FIFO. Waiting only for the second job must acquire both writes,
+     * even though the client reuses the same manifest storage for the second submit. */
+    NativeAdrenoMemory::setUnmappedUser(false);
+    native_adreno_wc_enabled=0;
+    NativeAdrenoAbiBoAlloc cached{8192,12,0};
+    NativeAdrenoAbiBoAllocReply targets[2]{};
+    void *expected[2]{};
+    for(unsigned i=0;i<2;++i) {
+        CHECK(!p.client.allocBo(&cached,&targets[i]));
+        NativeAdrenoAbiBoMap map{targets[i].handle,Base+8192*(i+1),3,0,2,0};
+        CHECK(!p.client.mapBo(&map,&mapped));
+        auto *mem=p.client.memoryOf(targets[i].handle);
+        CHECK(mem && mem->mapping());
+        expected[i]=static_cast<unsigned char *>(mem->mapping())+4096*i;
+    }
+    native_adreno_wc_enabled=1;
+    invalidations.clear();
+    m.access_count=1;
+    for(unsigned i=0;i<2;++i) {
+        m.accesses[0]={targets[i].handle,i,NativeAdrenoAccessFlagWrite|1u,0};
+        CHECK(!submit() && reply.fence);
+    }
+    NativeAdrenoAbiWaitFence last{reply.fence,0};
+    CHECK(p.client.waitFence(&last,&ringclock)==kIOReturnTimeout);
+    CHECK(invalidations.empty() && p.execbuf.outstanding()==2);
+    fencemem[1]=uint32_t(last.fence);
+    CHECK(!p.client.waitFence(&last,&ringclock));
+    CHECK(!p.execbuf.outstanding() && invalidations.size()==2);
+    for(void *address:expected) {
+        unsigned hits=0;
+        for(auto call:invalidations)if(call.first==address && call.second==4096)++hits;
+        CHECK(hits==1);
+    }
+    CHECK(!p.client.waitFence(&last,&ringclock) && invalidations.size()==2);
+    native_adreno_vm_scoped=0;
+    CHECK(!p.client.releaseAll(&ringclock,1000));
+    CHECK(!p.vm.detach());
+    CHECK(!p.tables.retireAfterQuiescence() && !p.tables.release());
+    NativeAdrenoMemory::setUnmappedUser(false);
+    puts("PASS A2 client");
+    return 0;
+}
+
+int main(int argc,char **argv)
+{
+    if(argc==2 && !strcmp(argv[1],"--route3"))return route3();
     unsigned checks=0;
     /* the latency buckets: 16 us times powers of 4, the last one open */
     CHECK(NativeAdrenoP0bBucket(0)==0 && NativeAdrenoP0bBucket(15)==0 && NativeAdrenoP0bBucket(16)==1 && NativeAdrenoP0bBucket(63)==1 &&

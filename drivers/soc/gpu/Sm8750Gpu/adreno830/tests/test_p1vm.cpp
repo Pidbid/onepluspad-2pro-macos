@@ -25,9 +25,15 @@ extern "C" {extern uint64_t (*native_adreno_vm_now_us)(void);}
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return kIOReturnSuccess;}
 static unsigned tableCleans;
+/* Route 3 (stage 1.4): the owned-page maintenance calls of the scoped-maintenance checks, in order, with their operation (only
+ * recorded while that section asks for it, so the replay's millions of calls cost nothing). */
+static bool recordOwned;
+static std::vector<std::pair<uintptr_t,size_t>> ownedCalls;
+static std::vector<unsigned> ownedOps;
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
 {
     CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));
+    if(recordOwned) {ownedCalls.push_back({uintptr_t(mapping),bytes});ownedOps.push_back(unsigned(op));}
     ++fixture.cache_calls;if(bytes==4096 && op==NativeAdrenoClean)++tableCleans;
     return fixture.cache_calls==fixture.cache_fail_call?kIOReturnIOError:kIOReturnSuccess;
 }
@@ -123,8 +129,9 @@ static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova
 }
 static NativeAdrenoVmPagedStats stats(const NativeAdrenoVm &vm) {NativeAdrenoVmPagedStats s;vm.pagedStats(&s);return s;}
 /* A poisoned VM keeps every page and reference by design; the host frees the doubles' storage by hand. */
-static void scrap()
+static void scrap(Paged &p)
 {
+    p.vm.discardHostFixture();
     for(auto *d:fixture.live) {std::free(d->raw);delete d;}
     fixture.live.clear();
     for(void *m:fixture.metadata)std::free(m);
@@ -342,7 +349,7 @@ static void trimOrder()
     OK(clientMap(p.vm,&bo,UINT64_C(0x100000000),3,&h,true)==kIOReturnNotReady);
     prog.tlb_limit=0;
     OK(!bo.release() && p.vm.detach()==kIOReturnBusy && p.vm.releasePaged()==kIOReturnBusy);   /* nothing is given back */
-    scrap();
+    scrap(p);
 }
 /* P1b: one tick's trim stops once its budget is spent and the next tick goes on; neighbouring unmaps share a 2 MiB-block range;
  * more pending ranges than slots start a sweep that also resumes tick by tick. */
@@ -395,7 +402,7 @@ static void publishFailure()
        bo.quarantined());
     fixture.cache_fail_call=0;
     OK(p.vm.detach()==kIOReturnBusy && p.vm.releasePaged()==kIOReturnBusy);
-    scrap();
+    scrap(p);
 }
 
 /* ---- the gpu-paged0c H-on peak (console.out:48282-48300) ------------------------------------------------------------------------- */
@@ -562,8 +569,96 @@ static unsigned replay(bool full)
     return unsigned(order.size()+2);
 }
 
+/* Route 3 (stage 1.4, adreno830/NativeAdrenoVm.h): the scoped submission maintenance of method 19's manifest. A COMPLETE manifest
+ * narrows the per-submission clean and the completion invalidate to the ranges it names; every other shape is the whole-list pass,
+ * byte for byte. A maintained mapping the manifest does not name is left alone; the entries are clamped to the BO and page aligned;
+ * a handle that is not a maintained mapping does nothing. The gate off (sm8750-gpu-maint, default) is the whole-list pass too. */
+static void scoped()
+{
+    Paged p;
+    CHECK(up(p,config())==kIOReturnSuccess);
+    /* a kernel buffer (its CPU view is cacheable: a maintained writable own mapping) and a GPU-read-only import (a maintained one) */
+    NativeAdrenoMemory kb;
+    CHECK(!kb.allocate(8*4096,40,true,8*4096) && kb.mapping());
+    uint64_t kh=0;
+    OK(p.vm.map(&kb,0,0x300000,ArmSmmu4KRead|ArmSmmu4KWrite|ArmSmmu4KPrivileged,0,2,&kh)==kIOReturnSuccess && kh);
+    NativeAdrenoMemory imp;
+    CHECK(!imp.importTask(reinterpret_cast<void *>(2),0x20000000,8*4096,40,8*4096));
+    uint64_t ih=0;
+    OK(clientMap(p.vm,&imp,UINT64_C(0x100000000),ArmSmmu4KRead,&ih,true)==kIOReturnSuccess && ih);
+    OK(p.vm.maintainedCount()==2);
+    recordOwned=true;
+    /* the gate off: both calls are the whole-list passes whatever the scope says */
+    native_adreno_vm_scoped=0;
+    ownedCalls.clear();ownedOps.clear();
+    const uint64_t phys0=fixture.physical_bytes;
+    const uint32_t fallbacks=native_adreno_vm_scope[3];
+    const NativeAdrenoVmScopeEntry first[]={{kh,4096,4096,NativeAdrenoVmScopeRead}};
+    const NativeAdrenoVmScope named{first,1,true,false};
+    OK(p.vm.publishMappedScoped(&named)==kIOReturnSuccess && ownedCalls.size()==1 && ownedCalls[0].second==8*4096 &&
+       ownedOps[0]==unsigned(NativeAdrenoClean));
+    OK(fixture.physical_bytes==phys0+8*4096);   /* the import, not named at all: cleaned whole */
+    OK(native_adreno_vm_scope[3]==fallbacks+1);
+    OK(p.vm.needsAcquireWork(&named));          /* off: the conservative answer */
+    native_adreno_vm_scoped=1;
+    /* a COMPLETE scope naming only the kernel buffer's second page: only that page is cleaned, the import is skipped */
+    const uint32_t submits=native_adreno_vm_scope[0],entries=native_adreno_vm_scope[1],skips=native_adreno_vm_scope[2];
+    ownedCalls.clear();ownedOps.clear();
+    OK(p.vm.publishMappedScoped(&named)==kIOReturnSuccess && ownedCalls.size()==1 &&
+       ownedCalls[0].first==uintptr_t(kb.mapping())+4096 && ownedCalls[0].second==4096 && ownedOps[0]==unsigned(NativeAdrenoClean));
+    OK(fixture.physical_bytes==phys0+8*4096);   /* no clean of the import this time */
+    OK(native_adreno_vm_scope[0]==submits+1 && native_adreno_vm_scope[1]==entries+1 && native_adreno_vm_scope[2]==skips+1);
+    /* a page offset past the BO is ignored, a range over its end is clamped: the union is the BO's 7 remaining pages */
+    const NativeAdrenoVmScopeEntry clampEntries[]={{kh,4096,7*4096,NativeAdrenoVmScopeWrite},{kh,4096*64,4096,NativeAdrenoVmScopeRead}};
+    const NativeAdrenoVmScope clamp{clampEntries,2,true,false};
+    ownedCalls.clear();ownedOps.clear();
+    OK(p.vm.publishMappedScoped(&clamp)==kIOReturnSuccess && ownedCalls.size()==1 &&
+       ownedCalls[0].first==uintptr_t(kb.mapping())+4096 && ownedCalls[0].second==7*4096);
+    /* an incomplete manifest, an empty one, one over the ABI's cap, a null scope and a scope of only unknown handles: the whole-list
+     * pass, counted as fallbacks except for the last, which cleans nothing because no maintained mapping is named */
+    ownedCalls.clear();
+    NativeAdrenoVmScope incomplete{first,1,false,false};
+    OK(p.vm.publishMappedScoped(&incomplete)==kIOReturnSuccess && ownedCalls.size()==1 && ownedCalls[0].second==8*4096);
+    NativeAdrenoVmScope empty{first,0,true,false};
+    OK(p.vm.publishMappedScoped(&empty)==kIOReturnSuccess && ownedCalls.size()==2 && ownedCalls[1].second==8*4096);
+    std::vector<NativeAdrenoVmScopeEntry> many(NativeAdrenoVmScopeMaxEntries+1,{kh,0,4096,NativeAdrenoVmScopeRead});
+    NativeAdrenoVmScope over{many.data(),uint32_t(many.size()),true,false};
+    OK(p.vm.publishMappedScoped(&over)==kIOReturnSuccess && ownedCalls.size()==3 && ownedCalls[2].second==8*4096);
+    OK(p.vm.publishMappedScoped(nullptr)==kIOReturnSuccess && ownedCalls.size()==4 && ownedCalls[3].second==8*4096);
+    const NativeAdrenoVmScopeEntry unknown[]={{kh+ih+1,0,4096,NativeAdrenoVmScopeWrite}};
+    const NativeAdrenoVmScope stranger{unknown,1,true,false};
+    OK(p.vm.publishMappedScoped(&stranger)==kIOReturnSuccess && ownedCalls.size()==4 && !p.vm.needsAcquireWork(&stranger));
+    /* the completion pass: only the named range of the maintained writable own mapping, and only if the scope names it */
+    ownedCalls.clear();ownedOps.clear();
+    const NativeAdrenoVmScopeEntry acquireOne[]={{kh,8192,4096,NativeAdrenoVmScopeWrite}};
+    const NativeAdrenoVmScope acquire{acquireOne,1,true,false};
+    OK(p.vm.needsAcquireWork(&acquire));
+    OK(p.vm.acquireImportedScoped(&acquire)==kIOReturnSuccess && ownedCalls.size()==1 &&
+       ownedCalls[0].first==uintptr_t(kb.mapping())+8192 && ownedCalls[0].second==4096 &&
+       ownedOps[0]==unsigned(NativeAdrenoInvalidate));
+    /* the import never takes the completion pass (it was invalidated once at map), so a scope naming only it has nothing to do */
+    const NativeAdrenoVmScopeEntry importOnly[]={{ih,0,4096,NativeAdrenoVmScopeWrite}};
+    const NativeAdrenoVmScope imported{importOnly,1,true,false};
+    ownedCalls.clear();
+    OK(!p.vm.needsAcquireWork(&imported));
+    OK(p.vm.acquireImportedScoped(&imported)==kIOReturnSuccess && ownedCalls.empty());
+    /* the whole-list pass, for the contrast: the same completion maintains the kernel buffer's whole BO */
+    ownedCalls.clear();
+    OK(p.vm.acquireImportedScoped(nullptr)==kIOReturnSuccess && ownedCalls.size()==1 && ownedCalls[0].second==8*4096 &&
+       ownedOps[0]==unsigned(NativeAdrenoInvalidate));
+    recordOwned=false;
+    native_adreno_vm_scoped=0;
+    CHECK(!p.vm.unmap(kh) && !p.vm.unmap(ih) && !kb.release() && !imp.release());
+    down(p);
+}
+
 int main(int argc,char **argv)
 {
+    if(argc==2 && !strcmp(argv[1],"--route3")) {
+        scoped();
+        std::puts("PASS: scoped VM maintenance");
+        return 0;
+    }
     const bool full=argc>1 && !strcmp(argv[1],"--replay");
     if(full) {replay(true);return 0;}
     image();
@@ -574,12 +669,15 @@ int main(int argc,char **argv)
     trimBudget();
     trimOrder();
     publishFailure();
+    scoped();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "
         "(TLBIVAL <= 512 pages, else TLBIASID); the tick's trim: one TLBIASID + TLBSYNC, pages freed only after it; reserve-then-"
         "commit refusals (table cap, a list that cannot grow), the cap and the render server's reserve in bytes, none poisons; a failed "
-        "sync or publish poisons and keeps every page; replay of the gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
+        "sync or publish poisons and keeps every page; scoped submission maintenance: a COMPLETE manifest narrows both passes to the "
+        "ranges it names (clamped, page aligned) and skips what it omits, every other shape is the whole-list pass; "
+        "replay of the gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
         checks,replayed);
     return 0;
 }

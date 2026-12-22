@@ -131,6 +131,28 @@ extern "C" int (*native_adreno_cached_read32)(uint64_t physical,uint32_t *value)
  * DRAM (a fresh uncached mapping) read it. A line that differs is cleaned and invalidated and DRAM read again: when DRAM then holds the
  * cached copy the line was dirty (*dirty), when DRAM is unchanged it was a stale clean copy (*stale). 0 on success. */
 extern "C" int (*native_adreno_line_audit)(uint64_t physical,size_t bytes,uint32_t *dirty,uint32_t *stale);
+/* UniXNU-piano (stage 1.4, Route 3 method 19 SubmitManifest): scoped submission maintenance. A submit whose manifest carries the
+ * COMPLETE bit (ABI bit1) names every BO it touches, so the maintenance may clean (publish) and invalidate (acquire) only the
+ * ranges it lists instead of every maintained mapping. The scope below is the kernel's resolved form: the submit layer has
+ * already turned the client's BO handles into VM map handles, and its page-granular accesses into byte ranges.
+ * native_adreno_vm_scoped (sm8750-gpu-maint=scoped) selects it; off (0), every scoped call is exactly the whole-list call, so the
+ * Turnip path and any manifest-less submit keep today's behaviour byte for byte. */
+extern "C" volatile uint32_t native_adreno_vm_scoped;
+extern "C" volatile uint32_t native_adreno_vm_scope[4];   /* [0] scoped submits, [1] entries, [2] mappings skipped, [3] fallbacks */
+enum : uint32_t {NativeAdrenoVmScopeMaxEntries=60};   /* 960 bytes of 16-byte legacy entries */
+enum : uint8_t {NativeAdrenoVmScopeRead=1,NativeAdrenoVmScopeWrite=2};
+struct NativeAdrenoVmScopeEntry {
+    uint64_t handle;   /* the VM map handle of the BO */
+    uint64_t offset;   /* byte offset into the BO (a page offset of the ABI's access) */
+    uint64_t bytes;    /* bytes touched, page aligned by the caller (page_count << 12) */
+    uint8_t access;    /* NativeAdrenoVmScope* bits */
+};
+struct NativeAdrenoVmScope {
+    const NativeAdrenoVmScopeEntry *entries;
+    uint32_t count;
+    bool complete;       /* the manifest's COMPLETE bit: no BO of the submit is missing from entries */
+    bool has_cpu_tags;   /* the manifest's HAS_CPU_TAGS bit (kept for the follow-up skip work; unused by maintenance) */
+};
 class NativeAdrenoVm final {
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
@@ -320,6 +342,18 @@ public:
      * does nothing (GPU-written imports were cleaned and invalidated once when mapped, ARCHITECTURE 4.14.1). */
     IOReturn publishMapped();
     IOReturn acquireImported();
+    /* Route 3 (stage 1.4): the manifest's scoped maintenance of the same two passes. A null scope, one without the COMPLETE bit,
+     * an empty one, one over the ABI's entry cap, or the gate off (native_adreno_vm_scoped) is exactly publishMapped() /
+     * acquireImported(). Otherwise a maintained mapping the manifest does not name is skipped, and one it names is maintained over
+     * the union of its entries' ranges only (a maintained mapping with no usable range falls back to its whole BO). A handle that
+     * is not a live mapping is ignored: it cannot hold lines this VM maintains. */
+    IOReturn publishMappedScoped(const NativeAdrenoVmScope *scope);
+    IOReturn acquireImportedScoped(const NativeAdrenoVmScope *scope);
+    /* Whether acquireImportedScoped would maintain anything (false: a submit skips the completion pass entirely). Never false
+     * when the gate is off or the scope is unusable, so a caller's skip decision stays the conservative one. */
+    bool needsAcquireWork(const NativeAdrenoVmScope *scope) const;
+    /* The gate itself (boot arg sm8750-gpu-maint=scoped). */
+    static bool scopedMaintenance();
     /* M10 (ARCHITECTURE 4.6.1): once V4 proved the table walk coherent, a changed table page takes only dsb ishst (true); false
      * goes back to cleaning it to PoC. Applies to the following transactions. */
     IOReturn setTableWalkCoherent(bool coherent);
@@ -376,6 +410,9 @@ public:
     void pagedStats(NativeAdrenoVmPagedStats *out) const;
     /* After detach (no mapping left) and once no walker can reach the space (the bank disabled): every table and chunk back. */
     IOReturn releasePaged();
+#ifdef ADRENO830_HOST_TEST
+    void discardHostFixture();
+#endif
     /* The leaf the tables hold for iova (0: none), for tests and the fault detail. */
     uint64_t pagedLeaf(uint64_t iova) const;
 #ifdef ADRENO830_MACOS

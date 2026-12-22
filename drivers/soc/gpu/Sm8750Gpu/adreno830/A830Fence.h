@@ -85,6 +85,16 @@ class A830Fence final {
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
     uint32_t retired_=0;         /* newest seqno the retire hook was given */
     volatile NativeAdrenoAbiFencePage *fence_page_=nullptr;   /* optional shared read-only retired-fence page */
+    /* Route 3 (stage 1.2): the separate 'STAT' page. Its values come from the same retirement path as 'FN', so a client polling it
+     * sees a fence retire on the IRQ, not on a status tick. The two external counters are the board's suspend/recovery epoch. */
+    volatile NativeAdrenoSharedStatus *status_page_=nullptr;
+    const volatile uint32_t *status_suspends_=nullptr;
+    const volatile uint32_t *status_recovery_=nullptr;
+    uint32_t status_fault_epoch_=0;
+    /* 0 idle, 1 publishing, 2 another publication requested. IRQ writers never wait. */
+    mutable uint32_t status_writer_=0;
+    void publishStatusPage() const;
+    void writeStatusSnapshot(volatile NativeAdrenoSharedStatus *page) const;
     const uint32_t *ext_lost_=nullptr;         /* optional external device-lost gate (g.gate.lost) */
     const uint32_t *ext_recovering_=nullptr;   /* optional external recovery gate (g.gate.recovering) */
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
@@ -198,6 +208,18 @@ public:
                       const uint32_t *ext_recovering=nullptr);
     /* Synchronize completed seqno and current lost/polling/recovering flags into the shared page. */
     void syncFencePage() const;
+    /* Route 3 (stage 1.2): attach the 4 KiB 'STAT' page (only its first 64 B are used) and the two optional board counters. Set before
+     * the device is published; a client may then map it through clientMemoryForType(NativeAdrenoStatusPageType) alongside 'FN'. */
+    void setSharedStatus(volatile NativeAdrenoSharedStatus *page,const volatile uint32_t *suspends=nullptr,
+        const volatile uint32_t *recovery_epoch=nullptr);
+    /* A submit was poisoned or the device lost: a global fault, so the page's epoch moves. */
+    void noteStatusFault();
+    /* Synchronize the status page from the current fence/board state (called on every 'FN' publication and flag change). */
+    void syncSharedStatus() const;
+    bool publishesStatus(const volatile NativeAdrenoSharedStatus *page) const
+    {
+        return page && __atomic_load_n(&status_page_,__ATOMIC_ACQUIRE)==page;
+    }
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
 };

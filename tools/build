@@ -1387,8 +1387,14 @@ def turnip_sources(output, inputs):
     abi = directory / 'abi'
     shutil.rmtree(abi, ignore_errors=True)
     abi.mkdir()
-    versioned = abi / 'NativeAdrenoABI.v2.h'
-    shutil.copyfile(REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h', versioned)
+    gpu = REPO / 'drivers/soc/gpu/Sm8750Gpu'
+    header = (gpu / 'adreno830/NativeAdrenoABI.h').read_text()
+    extension = '#include "../native-metal/NativeMetalABI.h"'
+    if header.count(extension) != 1:
+        raise ValueError('Unexpected NativeMetal ABI include')
+    # Turnip hashes only the headers directly inside abi/.
+    (abi / 'NativeAdrenoABI.v2.h').write_text(header.replace(extension, '#include "NativeMetalABI.h"'))
+    shutil.copyfile(gpu / 'native-metal/NativeMetalABI.h', abi / 'NativeMetalABI.h')
     (abi / 'NativeAdrenoABI.h').write_text('#include "NativeAdrenoABI.v2.h"\n')
     print(mesa)
 
@@ -1452,6 +1458,7 @@ def graphics_versions(builtin_pack=None, *, image=''):
     panel_active = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['display']['panel']['active']
     turnip = hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode())
     update(turnip, [REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',
+                    REPO / 'drivers/soc/gpu/Sm8750Gpu/native-metal/NativeMetalABI.h',
                     REPO / 'tools/build-support/turnip.py', REPO / 'tools/build-support/macho-weak-self-binds.py'])
     turnip.update((REPO / 'tools/build-support/Dockerfile').read_bytes())
     turnip.update(PIN['mesa']['commit'].encode() + b'\0' + image.encode())
