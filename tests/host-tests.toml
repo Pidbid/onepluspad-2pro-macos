@@ -454,6 +454,23 @@ paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.", "dri
 run = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_sm8750_rpmh.c drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.c -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "gpu-a830-client-query"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoClient.",
+         "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+         "drivers/soc/gpu/tests/adreno830-client-query.cpp"]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/IOKit"
+echo '#include "XnuMemoryFixture.h"' > "$OUT/IOKit/IOReturn.h"
+flags=(-std=c++17 -O1 -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+       -isystem "$OUT" -isystem "$a/../board/tests/host-include" -isystem "$a/tests" -I"$a")
+# As in gpu-error-contract, build the upstream driver object separately from the strict host test.
+c++ "${flags[@]}" -c "$a/NativeAdrenoClient.cpp" -o "$OUT/client.o"
+c++ "${flags[@]}" -Wall -Wextra drivers/soc/gpu/tests/adreno830-client-query.cpp "$OUT/client.o" -o "$OUT/query"
+"$OUT/query"
+'''
+
+[[test]]
 name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/"]
 run = '''
