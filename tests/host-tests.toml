@@ -1186,6 +1186,34 @@ python3 -I userland/bench/snapdragon-hackintosh/tools/frame-pacing/report.py "$O
 '''
 
 [[test]]
+name = "bench-a830-readback"
+paths = ["userland/bench/tests/", "userland/bench/build.py", "drivers/soc/gpu/Sm8750Gpu/adreno830/A830SelfTest.",
+         "drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4/"]
+run = '''
+g=drivers/soc/gpu/Sm8750Gpu
+a=$g/adreno830
+k=$g/kits/AdrenoPM4
+t=userland/bench/tests
+flags=(-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
+c++ -std=c++17 "${flags[@]}" "$t/test_indexed_frame.cpp" -o "$OUT/frame"
+"$OUT/frame"
+cc -std=c11 "${flags[@]}" -c "$k/AdrenoPM4.c" -o "$OUT/pm4.o"
+mkdir -p "$OUT/IOKit" "$OUT/kern"
+for h in IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/kern/clock.h"
+host=(-std=c++23 -DADRENO830_HOST_TEST -isystem "$OUT" -isystem "$g/board/tests/host-include"
+      -isystem "$a/tests" -isystem "$a" -isystem "$k" -isystem "$g/kits/ArmSmmu4K")
+# Use the same host fence objects as gpu-retired-fence-memstore-a830.
+for s in A830SelfTest A830Fence A830Irq Adreno830Status tests/A830HostSched; do
+  c++ "${host[@]}" -O1 -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c "$a/$s.cpp" -o "$OUT/${s##*/}.o"
+done
+c++ "${host[@]}" "${flags[@]}" -pthread "$t/test_cross_page.cpp" "$OUT"/*.o -o "$OUT/page"
+"$OUT/page"
+'''
+
+[[test]]
 name = "bench-frame-trace"
 paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''
