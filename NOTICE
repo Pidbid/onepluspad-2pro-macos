@@ -882,3 +882,7 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+NativeMetal-A830 userland (MIT and individual Mesa notices)
+  https://github.com/deanu/NativeMetal-A830
+  See pins/nativemetal.lock.toml for the pinned commit and source history.
