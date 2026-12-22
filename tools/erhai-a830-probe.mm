@@ -733,7 +733,7 @@ static bool render(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib,
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|no-copy|system-no-copy|blit|stencil|buffer-view|fence|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
+        if (argc != 2) { std::fprintf(stderr, "usage: erhai-a830-probe info|system-info|no-copy|system-no-copy|blit|stencil|buffer-view|fence|compute|barrier|texture|draw|draw-direct|layer|system-layer|feedback|system-feedback|surface|system-surface|mps|system-mps|graph|system-graph\n"); return 2; }
         NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
         const bool systemGraph = !std::strcmp(argv[1], "system-graph");
         const bool graph = systemGraph || !std::strcmp(argv[1], "graph");
@@ -741,7 +741,8 @@ int main(int argc, char **argv)
         const bool systemImport = !std::strcmp(argv[1], "system-no-copy");
         const bool systemFeedback = !std::strcmp(argv[1], "system-feedback");
         const bool systemLayer = systemFeedback || !std::strcmp(argv[1], "system-layer");
-        const bool installed = systemMps || systemImport || systemLayer || !std::strcmp(argv[1], "system-surface");
+        const bool systemInfo = !std::strcmp(argv[1], "system-info");
+        const bool installed = systemInfo || systemMps || systemImport || systemLayer || !std::strcmp(argv[1], "system-surface");
         const bool mps = graph || systemMps || !std::strcmp(argv[1], "mps");
         if (mps && !installed) {
             auto bundle = [NSBundle bundleWithURL:[dir URLByAppendingPathComponent:@"NativeAdrenoMetal.bundle"]];
@@ -753,11 +754,23 @@ int main(int argc, char **argv)
         auto dev = installed ? MTLCreateSystemDefaultDevice() : openDevice(dir);
         if (!dev) return 1;
         NSLog(@"%s device: %@", installed ? "installed" : "private plugin", dev.name);
-        if ((systemMps || systemImport || systemLayer) && ![dev isKindOfClass:NSClassFromString(@"NMV2MetalDevice")]) {
+        if ((systemInfo || systemMps || systemImport || systemLayer) && ![dev isKindOfClass:NSClassFromString(@"NMV2MetalDevice")]) {
             std::fprintf(stderr, "%s requires a running NativeMetal V2 system\n", argv[1]);
             return 2;
         }
-        if (!std::strcmp(argv[1], "info")) return 0;
+        if (systemInfo || !std::strcmp(argv[1], "info")) {
+            for (SEL getter : {@selector(isDepth24Stencil8PixelFormatSupported),
+                               @selector(areProgrammableSamplePositionsSupported)}) {
+                if (![dev respondsToSelector:getter]) {
+                    NSLog(@"Missing MTLDevice getter: %@", NSStringFromSelector(getter));
+                    return 1;
+                }
+            }
+            const bool depth24 = dev.depth24Stencil8PixelFormatSupported;
+            const bool programmable = dev.programmableSamplePositionsSupported;
+            std::printf("A830 %s: depth24Stencil8=%d programmableSamplePositions=%d\n", argv[1], depth24, programmable);
+            return depth24 || programmable ? 1 : 0;
+        }
         auto queue = [dev newCommandQueue];
         if (!queue) return 1;
         bool ok;

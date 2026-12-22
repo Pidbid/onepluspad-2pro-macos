@@ -1,0 +1,16 @@
+SPDX-License-Identifier: MIT
+Supply the required MTLDevice.h getters on the dynamic device. The V2
+pixel format map omits Depth24Unorm_Stencil8 and maxCustomSamplePositions
+is zero.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16299,6 +16299,8 @@
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
++- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
++- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return YES; }
+ - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
