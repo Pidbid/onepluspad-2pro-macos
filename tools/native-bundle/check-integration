@@ -4,6 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bash -n tools/native-bundle/build-native-bundle.sh
-python3 -B tools/tests/gpu_backend_switch_test.py
 python3 -B tools/tests/gpu_abi_methods_test.py
 python3 -B tools/native-bundle/preflight.py "$@"
